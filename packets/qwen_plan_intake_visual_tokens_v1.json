@@ -1,0 +1,29 @@
+[
+  {
+    "packet_id": "qwen-plan-intake-visual-tokens-v1",
+    "plan_id": "b552b498-f28a-4bf7-aec1-5e7081c3bc50",
+    "repo_id": "fb8c890926f81b7a2f9bb7c867fbb89f05cbd5c891461778882f678805d973ff",
+    "contract_version": "plan-intake-slice-v1",
+    "charter_version": "1.2.0",
+    "owner": "ollama",
+    "workspace": {"mode": "isolated-git-worktree", "path": "G:\\codex\\ai_builder_qwen_plan_intake_visuals"},
+    "git_checkpoint": {"required_after_verification": true},
+    "task": "Implement only the frozen visual-token portion of Plan Intake Slice Contract v1. Read ui_next/app/styles.css. Update the existing root color variables and font stacks so the main canvas is #181818, offset panels use #221F20, readable text remains white/light, and the UI/content font stack starts with Inter and Segoe UI while monospace is restricted to metadata. Preserve the existing responsive rules, Framer Motion support, reduced-motion fallback, and all selectors. Do not change layout structure or any other file. Use a small exact patch/edit only. Finish with the required git diff command and factual evidence.",
+    "allowed_read_paths": ["ui_next/app/styles.css"],
+    "allowed_edit_paths": ["ui_next/app/styles.css"],
+    "allowed_create_paths": [],
+    "allowed_list_paths": ["."],
+    "allowed_search_paths": ["ui_next/app"],
+    "allowed_commands": ["git diff -- ui_next/app/styles.css"],
+    "required_successful_commands": ["git diff -- ui_next/app/styles.css"],
+    "required_read_paths": ["ui_next/app/styles.css"],
+    "required_initial_read_paths": ["ui_next/app/styles.css"],
+    "required_changed_paths": ["ui_next/app/styles.css"],
+    "require_change": true,
+    "forbidden_scope": ["all files except ui_next/app/styles.css", "layout changes", "dependency changes", "content removal", "network access", "cloud providers"],
+    "acceptance_criteria": ["root visual tokens use #181818 and #221F20", "UI/content font stack starts with Inter and Segoe UI", "monospace remains available only for metadata/command styling", "responsive and reduced-motion rules remain present", "only ui_next/app/styles.css changes"],
+    "escalation_conditions": ["Qwen cannot emit a permitted exact patch after reading the owned stylesheet", "Qwen reports a real adapter or repository blocker"],
+    "allow_report_blocked": true,
+    "memory_tags": ["ui", "tokens", "responsive", "motion"]
+  }
+]
