@@ -31,6 +31,19 @@ type Capabilities = { job_id: string | null; actions: { stop: boolean; ask_worke
 type Settings = { cloud_lock: boolean; providers: Record<string, string> };
 type Project = { path: string; label: string; last_used_at: string };
 type Lead = "auto" | "codex" | "ollama" | "grok" | "claude";
+/** Read-only plan payload from GET /api/runs/{run_id}/plan only. Never inferred from events or run detail. */
+type RunPlan = {
+  run_id: string;
+  plan_id: string;
+  repo: string;
+  task: string;
+  selected_lead: string;
+  status: string;
+  created_at: string;
+  final_plan_valid: boolean;
+  buildable: boolean;
+  final_plan: string;
+};
 
 const TASK_MAX = 2000;
 const LEAD_OPTIONS: { value: Lead; label: string }[] = [
@@ -111,14 +124,22 @@ export default function CommandCenter() {
   const [planLead, setPlanLead] = useState<Lead>("auto");
   const [planSubmitting, setPlanSubmitting] = useState(false);
   const [planError, setPlanError] = useState("");
+  const [reviewOpen, setReviewOpen] = useState(false);
+  const [reviewPlan, setReviewPlan] = useState<RunPlan | null>(null);
+  const [reviewLoading, setReviewLoading] = useState(false);
+  const [reviewError, setReviewError] = useState("");
+  const [buildSubmitting, setBuildSubmitting] = useState(false);
   const streamRef = useRef<HTMLDivElement>(null);
   const planOpenRef = useRef(false);
+  const reviewOpenRef = useRef(false);
 
   const selectedRun = useMemo(() => runs.find((run) => run.run_id === selectedId) ?? null, [runs, selectedId]);
   const canMessage = Boolean(selectedId && selectedId === capabilities?.job_id && capabilities.actions.ask_worker);
   const canStop = Boolean(capabilities?.actions.stop);
   const currentGrade = useMemo(() => [...events].reverse().find((event) => event.type === "grade" && event.score !== undefined), [events]);
   const canPlan = Boolean(planRepo.trim() && planTask.trim() && !planSubmitting);
+  const canReview = Boolean(selectedRun?.final_plan_valid);
+  const canApproveBuild = Boolean(reviewPlan?.buildable && !buildSubmitting && !reviewLoading);
   const savedProjectValue = projects.some((project) => project.path === planRepo) ? planRepo : "";
   const taskLength = planTask.length;
   const taskValidation = taskLength > TASK_MAX
@@ -191,6 +212,12 @@ export default function CommandCenter() {
     streamRef.current?.scrollTo({ top: streamRef.current.scrollHeight, behavior: reduceMotion ? "auto" : "smooth" });
   }, [events, reduceMotion]);
 
+  // Drop a loaded review if the selected run changes under it (e.g. active job takeover).
+  useEffect(() => {
+    if (!reviewOpenRef.current || !reviewPlan) return;
+    if (selectedId !== reviewPlan.run_id) closeReview();
+  }, [selectedId, reviewPlan]);
+
   async function sendMessage(event: FormEvent) {
     event.preventDefault();
     const text = composer.trim();
@@ -218,10 +245,15 @@ export default function CommandCenter() {
     } catch (cause) { setError(cause instanceof Error ? cause.message : "Could not stop the active run"); }
   }
 
-  function chooseRun(runId: string) { setSelectedId(runId); setSidebarOpen(false); }
+  function chooseRun(runId: string) {
+    setSelectedId(runId);
+    setSidebarOpen(false);
+    if (reviewOpenRef.current) closeReview();
+  }
   function dismiss() { setError(""); setNotice(""); }
 
   function openPlan() {
+    if (reviewOpenRef.current) closeReview();
     setDetailsOpen(false);
     setSidebarOpen(false);
     planOpenRef.current = true;
@@ -234,6 +266,68 @@ export default function CommandCenter() {
     planOpenRef.current = false;
     setPlanOpen(false);
     // Keep entered fields so a failed or abandoned attempt can be resumed.
+  }
+
+  function closeReview() {
+    reviewOpenRef.current = false;
+    setReviewOpen(false);
+    setReviewPlan(null);
+    setReviewError("");
+    setReviewLoading(false);
+    setBuildSubmitting(false);
+  }
+
+  async function openReview() {
+    if (!selectedId || !selectedRun?.final_plan_valid) return;
+    planOpenRef.current = false;
+    setPlanOpen(false);
+    setDetailsOpen(false);
+    setSidebarOpen(false);
+    reviewOpenRef.current = true;
+    setReviewOpen(true);
+    setReviewPlan(null);
+    setReviewError("");
+    setBuildSubmitting(false);
+    setReviewLoading(true);
+    try {
+      // Plan body comes only from this endpoint — never from events or run detail.
+      const plan = await api<RunPlan>(`/api/runs/${encodeURIComponent(selectedId)}/plan`);
+      if (!reviewOpenRef.current) return;
+      setReviewPlan(plan);
+    } catch (cause) {
+      if (!reviewOpenRef.current) return;
+      setReviewError(cause instanceof Error ? cause.message : "Could not load plan");
+    } finally {
+      if (reviewOpenRef.current) setReviewLoading(false);
+    }
+  }
+
+  async function approveAndBuild() {
+    if (!reviewPlan?.buildable || buildSubmitting) return;
+    setBuildSubmitting(true);
+    setReviewError("");
+    try {
+      const result = await api<{ job_id: string; status: string }>("/api/build", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ repo: reviewPlan.repo, plan_id: reviewPlan.plan_id }),
+      });
+      reviewOpenRef.current = false;
+      setReviewOpen(false);
+      setReviewPlan(null);
+      setReviewError("");
+      setError("");
+      setSelectedId(result.job_id);
+      setNotice(`BUILD STARTED · ${result.job_id}`);
+      await Promise.all([refreshRuns(), refreshState()]);
+    } catch (cause) {
+      const message = cause instanceof Error ? cause.message : "Could not start build";
+      // Keep drawer and plan text intact; surface the real server error only.
+      if (reviewOpenRef.current) setReviewError(message);
+      else setError(message);
+    } finally {
+      setBuildSubmitting(false);
+    }
   }
 
   async function submitPlan(event: FormEvent) {
@@ -286,7 +380,7 @@ export default function CommandCenter() {
     </motion.aside>
 
     <section className="workspace">
-      <header className="command-header"><div className="header-left"><button className="icon-button mobile-menu" onClick={() => setSidebarOpen(true)} aria-label="Open conversations">☰</button><div><p>SESSION / {job?.status === "running" ? "ACTIVE" : "STANDBY"}</p><h1>{selectedRun?.task || "Select a conversation"}</h1></div></div><div className="header-actions"><button className="plan-trigger" type="button" onClick={openPlan} aria-label="New plan">NEW PLAN</button><div className="live-indicator"><span className={job?.status === "running" ? "active" : ""}></span>{job?.status === "running" ? "LIVE" : "IDLE"}</div><button className="details-trigger" type="button" onClick={() => setDetailsOpen(true)} disabled={!selectedId}>RUN INFO <span>→</span></button></div></header>
+      <header className="command-header"><div className="header-left"><button className="icon-button mobile-menu" onClick={() => setSidebarOpen(true)} aria-label="Open conversations">☰</button><div><p>SESSION / {job?.status === "running" ? "ACTIVE" : "STANDBY"}</p><h1>{selectedRun?.task || "Select a conversation"}</h1></div></div><div className="header-actions"><button className="plan-trigger" type="button" onClick={openPlan} aria-label="New plan">NEW PLAN</button>{canReview && <button className="review-trigger" type="button" onClick={() => void openReview()} aria-label="Review plan">REVIEW PLAN</button>}<div className="live-indicator"><span className={job?.status === "running" ? "active" : ""}></span>{job?.status === "running" ? "LIVE" : "IDLE"}</div><button className="details-trigger" type="button" onClick={() => setDetailsOpen(true)} disabled={!selectedId}>RUN INFO <span>→</span></button></div></header>
       <AnimatePresence>{(error || notice) && <motion.div className={`notice ${error ? "error" : ""}`} initial={{ opacity: 0, y: -8 }} animate={{ opacity: 1, y: 0 }} exit={{ opacity: 0, y: -8 }}><span>{error || notice}</span><button type="button" onClick={dismiss} aria-label="Dismiss message">×</button></motion.div>}</AnimatePresence>
 
       <div className="crew-strip">{["foreman", "ollama", "codex", "grok", "claude"].map((worker) => {
@@ -309,6 +403,31 @@ export default function CommandCenter() {
     </section>
 
     <AnimatePresence>{detailsOpen && <><motion.button className="detail-scrim" type="button" aria-label="Close run information" initial={{ opacity: 0 }} animate={{ opacity: 1 }} exit={{ opacity: 0 }} onClick={() => setDetailsOpen(false)} /><motion.aside className="detail-drawer" initial={reduceMotion ? false : { x: 360 }} animate={{ x: 0 }} exit={reduceMotion ? undefined : { x: 360 }} transition={movement} aria-label="Run information"><div className="drawer-head"><div><p>RUN INSPECTOR</p><h2>Real run state</h2></div><button className="icon-button" onClick={() => setDetailsOpen(false)} aria-label="Close run information">×</button></div><dl><div><dt>RUN ID</dt><dd>{selectedId ?? "—"}</dd></div><div><dt>STATUS</dt><dd>{String(detail?.status ?? selectedRun?.status ?? "—")}</dd></div><div><dt>LEAD</dt><dd>{String(detail?.selected_lead ?? selectedRun?.selected_lead ?? "—")}</dd></div><div><dt>PLAN ID</dt><dd>{String(detail?.plan_id ?? "—")}</dd></div><div><dt>CLOUD LOCK</dt><dd>{settings?.cloud_lock ? "ON" : "OFF"}</dd></div></dl>{currentGrade && <div className="grade-readout"><span>GROK GRADE</span><b>{currentGrade.score}/100</b><small>{currentGrade.verdict ?? currentGrade.status}</small></div>}<p className="drawer-note">This drawer reads saved run data only. It cannot start, alter, or grade work.</p></motion.aside></>}</AnimatePresence>
+
+    <AnimatePresence>{reviewOpen && <><motion.button className="review-scrim" type="button" aria-label="Close plan review" initial={{ opacity: 0 }} animate={{ opacity: 1 }} exit={{ opacity: 0 }} onClick={closeReview} /><motion.aside className="review-drawer" initial={reduceMotion ? false : { x: 420 }} animate={{ x: 0 }} exit={reduceMotion ? undefined : { x: 420 }} transition={movement} aria-label="Plan review" role="dialog" aria-modal="true">
+      <div className="drawer-head"><div><p>PLAN REVIEW</p><h2>Saved final plan</h2></div><button className="icon-button" type="button" onClick={closeReview} aria-label="Close plan review">×</button></div>
+      <div className="review-body">
+        {reviewLoading && <p className="review-status">Loading saved plan…</p>}
+        {reviewError && <div className="plan-error" role="alert">{reviewError}</div>}
+        {reviewPlan && <>
+          <dl className="review-meta">
+            <div><dt>PLAN ID</dt><dd>{reviewPlan.plan_id}</dd></div>
+            <div><dt>LEAD</dt><dd>{reviewPlan.selected_lead || "—"}</dd></div>
+            <div><dt>REPOSITORY</dt><dd>{reviewPlan.repo || "—"}</dd></div>
+            <div><dt>CREATED</dt><dd>{conciseTime(reviewPlan.created_at)}</dd></div>
+            <div><dt>STATE</dt><dd><span className={`review-state ${reviewPlan.status}`}>{reviewPlan.status.replace(/_/g, " ")}</span></dd></div>
+          </dl>
+          <div className="review-plan-block">
+            <span className="plan-label">Final plan</span>
+            <pre className="review-plan-text">{reviewPlan.final_plan}</pre>
+          </div>
+        </>}
+        {!reviewLoading && !reviewError && !reviewPlan && <p className="review-status">No plan loaded.</p>}
+      </div>
+      {reviewPlan?.buildable && <div className="review-actions">
+        <button className="review-build" type="button" onClick={() => void approveAndBuild()} disabled={!canApproveBuild}>{buildSubmitting ? "STARTING BUILD…" : "APPROVE & BUILD"}</button>
+      </div>}
+    </motion.aside></>}</AnimatePresence>
 
     <AnimatePresence>{planOpen && <><motion.button className="plan-scrim" type="button" aria-label="Close plan intake" initial={{ opacity: 0 }} animate={{ opacity: 1 }} exit={{ opacity: 0 }} onClick={closePlan} /><motion.aside className="plan-drawer" initial={reduceMotion ? false : { x: 420 }} animate={{ x: 0 }} exit={reduceMotion ? undefined : { x: 420 }} transition={movement} aria-label="Plan intake" role="dialog" aria-modal="true"><div className="drawer-head"><div><p>PLAN INTAKE</p><h2>New plan</h2></div><button className="icon-button" type="button" onClick={closePlan} aria-label="Close plan intake">×</button></div>
       <form className="plan-form" onSubmit={(event) => void submitPlan(event)}>
