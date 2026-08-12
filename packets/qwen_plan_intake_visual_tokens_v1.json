@@ -3,7 +3,7 @@
     "packet_id": "qwen-plan-intake-visual-tokens-v1",
     "plan_id": "b552b498-f28a-4bf7-aec1-5e7081c3bc50",
     "repo_id": "fb8c890926f81b7a2f9bb7c867fbb89f05cbd5c891461778882f678805d973ff",
-    "contract_version": "plan-intake-slice-v1",
+    "contract_version": "1.0.0",
     "charter_version": "1.2.0",
     "owner": "ollama",
     "workspace": {"mode": "isolated-git-worktree", "path": "G:\\codex\\ai_builder_qwen_plan_intake_visuals"},
