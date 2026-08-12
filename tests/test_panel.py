@@ -322,3 +322,216 @@ class PanelContractTests(unittest.TestCase):
             with self.assertRaises(RuntimeError) as raised:
                 panel.start_job(["python", "builder.py", "plan", "two"], "plan", self.repo)
         self.assertEqual(first["job_id"], str(raised.exception))
+
+    def test_project_history_empty_by_default(self):
+        self.assertEqual([], panel.list_projects())
+        server = ThreadingHTTPServer(("127.0.0.1", 0), panel.PanelHandler)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        host, port = server.server_address
+        try:
+            conn = HTTPConnection(host, port, timeout=5)
+            conn.request("GET", "/api/projects")
+            response = conn.getresponse()
+            body = json.loads(response.read().decode("utf-8"))
+            self.assertEqual(200, response.status)
+            self.assertEqual({"projects": []}, body)
+            conn.close()
+        finally:
+            server.shutdown()
+            thread.join(timeout=5)
+            server.server_close()
+
+    def test_project_history_persists_orders_and_deduplicates(self):
+        first = Path(self.tempdir.name) / "alpha"
+        second = Path(self.tempdir.name) / "beta"
+        first.mkdir()
+        second.mkdir()
+
+        panel.record_project(first)
+        panel.record_project(second)
+        panel.record_project(first)
+
+        projects = panel.list_projects()
+        self.assertEqual(2, len(projects))
+        self.assertEqual(str(first.resolve()), projects[0]["path"])
+        self.assertEqual("alpha", projects[0]["label"])
+        self.assertEqual(str(second.resolve()), projects[1]["path"])
+        self.assertEqual("beta", projects[1]["label"])
+        self.assertTrue(projects[0]["last_used_at"])
+        self.assertTrue(projects[1]["last_used_at"])
+
+        # Fresh load from the durable file under the temp state directory.
+        reloaded = panel.load_project_history()
+        self.assertEqual(2, len(reloaded))
+        self.assertEqual(str(first.resolve()), reloaded[0]["path"])
+        self.assertEqual(str(second.resolve()), reloaded[1]["path"])
+
+    def test_project_history_excludes_nonexistent_paths(self):
+        missing = Path(self.tempdir.name) / "gone"
+        missing.mkdir()
+        panel.record_project(missing)
+        missing.rmdir()
+
+        panel.record_project(self.repo)
+        projects = panel.list_projects()
+        self.assertEqual(1, len(projects))
+        self.assertEqual(str(self.repo.resolve()), projects[0]["path"])
+        self.assertEqual(self.repo.name, projects[0]["label"])
+
+        server = ThreadingHTTPServer(("127.0.0.1", 0), panel.PanelHandler)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        host, port = server.server_address
+        try:
+            conn = HTTPConnection(host, port, timeout=5)
+            conn.request("GET", "/api/projects")
+            response = conn.getresponse()
+            body = json.loads(response.read().decode("utf-8"))
+            self.assertEqual(200, response.status)
+            self.assertEqual(1, len(body["projects"]))
+            self.assertEqual(str(self.repo.resolve()), body["projects"][0]["path"])
+            conn.close()
+        finally:
+            server.shutdown()
+            thread.join(timeout=5)
+            server.server_close()
+
+    def test_accepted_plan_records_project_history(self):
+        fake_process = mock.Mock()
+        fake_process.poll.return_value = None
+        server = ThreadingHTTPServer(("127.0.0.1", 0), panel.PanelHandler)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        host, port = server.server_address
+        try:
+            with mock.patch("panel.subprocess.Popen", return_value=fake_process):
+                conn = HTTPConnection(host, port, timeout=5)
+                payload = {
+                    "repo": str(self.repo),
+                    "task": "implement project history",
+                    "lead": "auto",
+                }
+                conn.request(
+                    "POST",
+                    "/api/plan",
+                    body=json.dumps(payload),
+                    headers={"Content-Type": "application/json"},
+                )
+                response = conn.getresponse()
+                body = json.loads(response.read().decode("utf-8"))
+                self.assertEqual(202, response.status)
+                self.assertEqual("started", body["status"])
+                self.assertTrue(body["job_id"].startswith("panel-"))
+                conn.close()
+
+            projects = panel.list_projects()
+            self.assertEqual(1, len(projects))
+            self.assertEqual(str(self.repo.resolve()), projects[0]["path"])
+            self.assertEqual(self.repo.name, projects[0]["label"])
+            self.assertTrue(projects[0]["last_used_at"])
+
+            conn = HTTPConnection(host, port, timeout=5)
+            conn.request("GET", "/api/projects")
+            response = conn.getresponse()
+            listed = json.loads(response.read().decode("utf-8"))
+            self.assertEqual(200, response.status)
+            self.assertEqual({"projects": projects}, listed)
+            conn.close()
+        finally:
+            server.shutdown()
+            thread.join(timeout=5)
+            server.server_close()
+
+    def test_rejected_plan_does_not_record_project_history(self):
+        server = ThreadingHTTPServer(("127.0.0.1", 0), panel.PanelHandler)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        host, port = server.server_address
+        try:
+            # Invalid repository path is rejected before any history write.
+            conn = HTTPConnection(host, port, timeout=5)
+            conn.request(
+                "POST",
+                "/api/plan",
+                body=json.dumps({
+                    "repo": str(Path(self.tempdir.name) / "does-not-exist"),
+                    "task": "should not record",
+                    "lead": "auto",
+                }),
+                headers={"Content-Type": "application/json"},
+            )
+            response = conn.getresponse()
+            body = json.loads(response.read().decode("utf-8"))
+            self.assertEqual(400, response.status)
+            self.assertEqual({"error": "repo must be an existing directory"}, body)
+            conn.close()
+            self.assertEqual([], panel.list_projects())
+            self.assertFalse(panel.project_history_path().exists())
+
+            # Validation failure before job start must not create history.
+            conn = HTTPConnection(host, port, timeout=5)
+            conn.request(
+                "POST",
+                "/api/plan",
+                body=json.dumps({
+                    "repo": str(self.repo),
+                    "task": "",
+                    "lead": "auto",
+                }),
+                headers={"Content-Type": "application/json"},
+            )
+            response = conn.getresponse()
+            body = json.loads(response.read().decode("utf-8"))
+            self.assertEqual(400, response.status)
+            self.assertEqual({"error": "task must contain 1 to 500 characters"}, body)
+            conn.close()
+            self.assertEqual([], panel.list_projects())
+            self.assertFalse(panel.project_history_path().exists())
+
+            # Single-flight conflict rejects a second plan without recording it.
+            fake_process = mock.Mock()
+            fake_process.poll.return_value = None
+            with mock.patch("panel.subprocess.Popen", return_value=fake_process):
+                conn = HTTPConnection(host, port, timeout=5)
+                conn.request(
+                    "POST",
+                    "/api/plan",
+                    body=json.dumps({
+                        "repo": str(self.repo),
+                        "task": "first accepted plan",
+                        "lead": "auto",
+                    }),
+                    headers={"Content-Type": "application/json"},
+                )
+                response = conn.getresponse()
+                self.assertEqual(202, response.status)
+                response.read()
+                conn.close()
+
+                other = Path(self.tempdir.name) / "other-repo"
+                other.mkdir()
+                conn = HTTPConnection(host, port, timeout=5)
+                conn.request(
+                    "POST",
+                    "/api/plan",
+                    body=json.dumps({
+                        "repo": str(other),
+                        "task": "second blocked plan",
+                        "lead": "auto",
+                    }),
+                    headers={"Content-Type": "application/json"},
+                )
+                response = conn.getresponse()
+                body = json.loads(response.read().decode("utf-8"))
+                self.assertEqual(409, response.status)
+                self.assertEqual({"error": "job already running"}, body)
+                conn.close()
+
+            projects = panel.list_projects()
+            self.assertEqual(1, len(projects))
+            self.assertEqual(str(self.repo.resolve()), projects[0]["path"])
+        finally:
+            server.shutdown()
+            thread.join(timeout=5)
+            server.server_close()

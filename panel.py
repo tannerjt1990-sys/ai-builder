@@ -43,6 +43,8 @@ ARTIFACT_ALLOWLIST = frozenset({
 MESSAGE_RECIPIENTS = frozenset({"foreman", "ollama", "codex", "grok", "claude"})
 MEMORY_WORKERS = frozenset({"ollama", "grok", "codex", "claude"})
 MAX_ARTIFACT_BYTES = 512 * 1024
+PROJECT_HISTORY_LIMIT = 20
+PROJECT_HISTORY_NAME = "project_history.json"
 # v2 command-center is a static Next.js export. The prior Vite output remains
 # intact under ui/dist as a rollback artifact until the redesign is accepted.
 UI_DIST = HERE / "ui_next_dist"
@@ -52,6 +54,88 @@ _active_job: dict[str, Any] | None = None
 
 def repo_identity(repo: Path) -> str:
     return hashlib.sha256(str(repo.resolve()).encode("utf-8")).hexdigest()
+
+
+def project_history_path() -> Path:
+    """Bounded history store under the durable panel state directory."""
+    return STATE_DIR / PROJECT_HISTORY_NAME
+
+
+def _history_entry_path(raw: str) -> Path | None:
+    """Resolve a stored path string, or return None when it cannot be used."""
+    try:
+        path = Path(raw).expanduser().resolve()
+    except (OSError, RuntimeError, ValueError):
+        return None
+    return path
+
+
+def load_project_history() -> list[dict[str, str]]:
+    """Load persisted project history entries without validating directories."""
+    data = safe_json(project_history_path())
+    if not data:
+        return []
+    raw_projects = data.get("projects")
+    if not isinstance(raw_projects, list):
+        return []
+    entries: list[dict[str, str]] = []
+    for item in raw_projects:
+        if not isinstance(item, dict):
+            continue
+        path = item.get("path")
+        last_used_at = item.get("last_used_at")
+        if isinstance(path, str) and path.strip() and isinstance(last_used_at, str) and last_used_at.strip():
+            entries.append({"path": path, "last_used_at": last_used_at})
+    return entries
+
+
+def save_project_history(entries: list[dict[str, str]]) -> None:
+    """Persist only accepted local repository paths and timestamps."""
+    STATE_DIR.mkdir(exist_ok=True)
+    payload = {"projects": entries[:PROJECT_HISTORY_LIMIT]}
+    project_history_path().write_text(
+        json.dumps(payload, ensure_ascii=False, indent=2) + "\n",
+        encoding="utf-8",
+    )
+
+
+def record_project(repo: Path) -> None:
+    """Record a successfully accepted plan repository as most-recent history."""
+    resolved = str(repo.resolve())
+    timestamp = dt.datetime.now().isoformat(timespec="seconds")
+    entries = load_project_history()
+    deduped: list[dict[str, str]] = []
+    for entry in entries:
+        existing = _history_entry_path(entry["path"])
+        if existing is not None and str(existing) == resolved:
+            continue
+        if entry["path"] == resolved:
+            continue
+        deduped.append(entry)
+    deduped.insert(0, {"path": resolved, "last_used_at": timestamp})
+    save_project_history(deduped[:PROJECT_HISTORY_LIMIT])
+
+
+def list_projects() -> list[dict[str, str]]:
+    """Return newest-first history for existing directories only (max 20)."""
+    seen: set[str] = set()
+    projects: list[dict[str, str]] = []
+    for entry in load_project_history():
+        path = _history_entry_path(entry["path"])
+        if path is None or not path.is_dir():
+            continue
+        key = str(path)
+        if key in seen:
+            continue
+        seen.add(key)
+        projects.append({
+            "path": key,
+            "label": path.name,
+            "last_used_at": entry["last_used_at"],
+        })
+        if len(projects) >= PROJECT_HISTORY_LIMIT:
+            break
+    return projects
 
 
 def json_error(handler: BaseHTTPRequestHandler, status: int, message: str) -> None:
@@ -372,6 +456,9 @@ class PanelHandler(BaseHTTPRequestHandler):
         if parsed.path == "/api/runs":
             self.send_json(200, list_runs())
             return
+        if parsed.path == "/api/projects":
+            self.send_json(200, {"projects": list_projects()})
+            return
         if parsed.path == "/api/settings":
             self.send_json(200, public_settings())
             return
@@ -475,6 +562,8 @@ class PanelHandler(BaseHTTPRequestHandler):
                     return json_error(self, 400, "lead is invalid")
                 repo = validate_repo(body.get("repo"))
                 response = start_job([panel_python(), str(BUILDER_PATH), "plan", task.strip(), "--repo", str(repo), "--lead", lead.lower()], "plan", repo)
+                # Record only after accepted dispatch — rejected plans never write history.
+                record_project(repo)
                 return self.send_json(202, response)
             if parsed.path == "/api/build":
                 repo = validate_repo(body.get("repo"))
