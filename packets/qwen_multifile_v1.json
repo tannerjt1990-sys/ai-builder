@@ -1,0 +1,30 @@
+[
+  {
+    "packet_id": "qwen-multifile-v1",
+    "plan_id": "qwen-multifile-proof-v1",
+    "repo_id": "84ba943b71aee257e6641be21302e0a6f6b0425650d99a13d9e5eb897ce866b0",
+    "contract_version": "1.0.0",
+    "charter_version": "1.1.0",
+    "owner": "ollama",
+    "workspace": {"mode": "disposable-proof"},
+    "git_checkpoint": {"required_after_verification": true},
+    "task": "Read TASK.md, all three owned source modules, and both tests in the given order. Run npm test. Run npm run test:feature and inspect its actual output. From that evidence implement the stated behavior by editing only src/constants.mjs, src/formatters.mjs, and src/greeting.mjs. Do not edit tests. Rerun npm run test:feature and npm run test:all. Finish only after all required commands pass, with factual evidence. Return exactly one adapter action at a time.",
+    "allowed_read_paths": ["TASK.md", "package.json", "src/constants.mjs", "src/formatters.mjs", "src/greeting.mjs", "test/base.mjs", "test/feature.mjs"],
+    "allowed_edit_paths": ["src/constants.mjs", "src/formatters.mjs", "src/greeting.mjs"],
+    "allowed_list_paths": ["."],
+    "allowed_search_paths": ["."],
+    "allowed_commands": ["npm test", "npm run test:feature", "npm run test:all", "git status --short", "git diff"],
+    "required_successful_commands": ["npm test", "npm run test:feature", "npm run test:all"],
+    "required_observed_failures": ["npm run test:feature"],
+    "required_read_paths": ["TASK.md", "src/constants.mjs", "src/formatters.mjs", "src/greeting.mjs", "test/base.mjs", "test/feature.mjs"],
+    "required_initial_read_paths": ["TASK.md", "src/constants.mjs", "src/formatters.mjs", "src/greeting.mjs", "test/base.mjs", "test/feature.mjs"],
+    "required_changed_paths": ["src/constants.mjs", "src/formatters.mjs", "src/greeting.mjs"],
+    "required_pre_edit_commands": ["npm test"],
+    "required_pre_edit_failure_commands": ["npm run test:feature"],
+    "required_inspected_commands": ["npm run test:feature"],
+    "require_change": true,
+    "forbidden_scope": ["tests", "package.json", "files outside this disposable repository", "network access", "cloud providers"],
+    "acceptance_criteria": ["all three owned source modules change", "baseline is observed", "feature failure is observed and inspected", "feature and complete suites pass", "tests remain unchanged"],
+    "escalation_conditions": ["adapter rejects a required action repeatedly", "Qwen cannot obtain a required local test result", "complete suite remains failing after evidence-based repair"]
+  }
+]

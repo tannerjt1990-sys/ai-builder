@@ -1,0 +1,28 @@
+[
+  {
+    "packet_id": "qwen-test-repair-v1",
+    "plan_id": "qwen-test-repair-proof",
+    "repo_id": "3c25a17a226ea562c2612e830391fd4ab78674aa17b88ed88aa889056b6df7f2",
+    "contract_version": "1.0.0",
+    "charter_version": "1.1.0",
+    "owner": "ollama",
+    "workspace": {"mode": "disposable-proof"},
+    "git_checkpoint": {"required_after_verification": true},
+    "task": "Read TASK.md and inspect the repository yourself. You must run npm test before editing, read the relevant source and test files, implement the requested behavior in src/tags.mjs only, run npm run test:edge and inspect its real output, repair the cause if it fails, rerun npm run test:edge, then run npm run test:all. Do not edit tests. Finish only with factual evidence. Return one adapter action at a time.",
+    "allowed_read_paths": ["TASK.md", "package.json", "src/tags.mjs", "test/base.mjs", "test/edge.mjs"],
+    "allowed_edit_paths": ["src/tags.mjs"],
+    "allowed_list_paths": ["."],
+    "allowed_search_paths": ["."],
+    "allowed_commands": ["npm test", "npm run test:edge", "npm run test:all", "git status --short", "git diff"],
+    "required_successful_commands": ["npm test", "npm run test:edge", "npm run test:all"],
+    "required_observed_failures": ["npm run test:edge"],
+    "required_read_paths": ["TASK.md", "src/tags.mjs", "test/base.mjs", "test/edge.mjs"],
+    "required_pre_edit_commands": ["npm test"],
+    "required_inspected_commands": ["npm run test:edge"],
+    "required_initial_read_paths": ["TASK.md", "src/tags.mjs", "test/base.mjs", "test/edge.mjs"],
+    "require_change": true,
+    "forbidden_scope": ["all files except src/tags.mjs", "all tests", "network access", "cloud providers"],
+    "acceptance_criteria": ["baseline test is observed", "edge failure is observed from real output", "first-seen order is preserved", "complete test suite passes", "only src/tags.mjs changes"],
+    "escalation_conditions": ["adapter rejects a required action repeatedly", "Qwen cannot obtain a required test result", "complete suite remains failing after evidence-based repair"]
+  }
+]

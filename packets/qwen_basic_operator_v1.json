@@ -1,0 +1,25 @@
+[
+  {
+    "packet_id": "qwen-basic-operator-v1",
+    "plan_id": "qwen-basic-operator-proof",
+    "repo_id": "574eb25fe24da55cd3478f8316e82d4e1f1adfbdbe257ec7449b67b4f468b094",
+    "contract_version": "1.0.0",
+    "charter_version": "1.1.0",
+    "owner": "ollama",
+    "workspace": {"mode": "disposable-proof"},
+    "git_checkpoint": {"required_after_verification": true},
+    "task": "Read TASK.md, inspect the repository, then independently complete the requested basic local operator proof. You may only work within this one packet. You must create result.txt, edit it, run npm test, inspect its real output, and report completion only after the required command passes. Return one adapter action at a time.",
+    "allowed_read_paths": ["TASK.md", "package.json", "verify.mjs", "result.txt"],
+    "allowed_edit_paths": ["result.txt"],
+    "allowed_create_paths": ["result.txt"],
+    "allowed_list_paths": ["."],
+    "allowed_search_paths": ["."],
+    "allowed_commands": ["npm test", "git status --short", "git diff"],
+    "required_successful_commands": ["npm test"],
+    "required_read_paths": ["TASK.md"],
+    "require_change": true,
+    "forbidden_scope": ["all files except result.txt", "network access", "cloud providers"],
+    "acceptance_criteria": ["result.txt is created by Qwen", "result.txt is edited by Qwen", "npm test exits zero", "only result.txt changes"],
+    "escalation_conditions": ["adapter rejects a required action repeatedly", "npm test remains failing after evidence-based repair"]
+  }
+]

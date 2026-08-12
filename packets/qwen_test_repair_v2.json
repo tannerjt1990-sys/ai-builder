@@ -1,0 +1,29 @@
+[
+  {
+    "packet_id": "qwen-test-repair-v2",
+    "plan_id": "qwen-test-repair-proof-v2",
+    "repo_id": "b0da5d063b4f60633cd0e70b734b43b37f3827e2da14f34184126f23d487cee0",
+    "contract_version": "1.0.0",
+    "charter_version": "1.1.0",
+    "owner": "ollama",
+    "workspace": {"mode": "disposable-proof"},
+    "git_checkpoint": {"required_after_verification": true},
+    "task": "Read TASK.md and inspect this repository yourself. First read the specified source and test files. Run npm test. Run npm run test:edge and inspect its actual output. Diagnose the boundary failure from that evidence, edit only src/eligibility.mjs, rerun npm run test:edge, then npm run test:all. Do not edit tests. Finish only after every required command passes, with factual evidence. Return one adapter action at a time.",
+    "allowed_read_paths": ["TASK.md", "package.json", "src/eligibility.mjs", "test/base.mjs", "test/edge.mjs"],
+    "allowed_edit_paths": ["src/eligibility.mjs"],
+    "allowed_list_paths": ["."],
+    "allowed_search_paths": ["."],
+    "allowed_commands": ["npm test", "npm run test:edge", "npm run test:all", "git status --short", "git diff"],
+    "required_successful_commands": ["npm test", "npm run test:edge", "npm run test:all"],
+    "required_observed_failures": ["npm run test:edge"],
+    "required_read_paths": ["TASK.md", "src/eligibility.mjs", "test/base.mjs", "test/edge.mjs"],
+    "required_initial_read_paths": ["TASK.md", "src/eligibility.mjs", "test/base.mjs", "test/edge.mjs"],
+    "required_pre_edit_commands": ["npm test"],
+    "required_pre_edit_failure_commands": ["npm run test:edge"],
+    "required_inspected_commands": ["npm run test:edge"],
+    "require_change": true,
+    "forbidden_scope": ["all files except src/eligibility.mjs", "all tests", "network access", "cloud providers"],
+    "acceptance_criteria": ["baseline test is observed", "age-18 edge failure is observed and inspected", "source repair is owned by Qwen", "edge and complete suites pass", "only src/eligibility.mjs changes"],
+    "escalation_conditions": ["adapter rejects a required action repeatedly", "Qwen cannot obtain a required local test result", "complete suite remains failing after evidence-based repair"]
+  }
+]

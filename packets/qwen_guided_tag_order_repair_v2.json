@@ -1,0 +1,37 @@
+[
+  {
+    "packet_id": "qwen-guided-tag-order-repair-v2",
+    "plan_id": "local-qwen-proof",
+    "repo_id": "b8025dab932ad104e603a71cad833600bd25b13b90b2d6ae6560920465bfb912",
+    "contract_version": "1.0.0",
+    "charter_version": "1.1.0",
+    "owner": "ollama",
+    "workspace": {"mode": "disposable-proof"},
+    "git_checkpoint": {"required_after_verification": true},
+    "task": "This is a repair packet for the actual failing order test. Read src/task.js and test/edge.test.js, then run npm run test:edge. The failure proves that .sort() in normalizeTags changes first-seen order. Edit only src/task.js: remove only the .sort() call from the normalizeTags expression; keep trim, lowercase, blank filtering, Set de-duplication, and formatTask unchanged. Run npm run test:all. Finish only after it passes, with a factual report. Return one adapter action at a time.",
+    "allowed_read_paths": [
+      "src/task.js",
+      "test/edge.test.js"
+    ],
+    "allowed_edit_paths": [
+      "src/task.js"
+    ],
+    "allowed_commands": [
+      "npm run test:edge",
+      "npm run test:all"
+    ],
+    "required_successful_commands": [
+      "npm run test:all"
+    ],
+    "approved_content_removals": [
+      {
+        "path": "src/task.js",
+        "text": ".sort()"
+      }
+    ],
+    "require_change": true,
+    "forbidden_scope": ["all files except src/task.js", "formatTask", "all test files"],
+    "acceptance_criteria": ["normalizeTags preserves first-seen order", "only the approved .sort() removal occurs"],
+    "escalation_conditions": ["required read/test evidence cannot be obtained", "adapter rejects the next action", "full test suite remains failing"]
+  }
+]

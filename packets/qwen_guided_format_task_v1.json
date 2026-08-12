@@ -1,0 +1,37 @@
+[
+  {
+    "packet_id": "qwen-guided-format-task-v1",
+    "plan_id": "local-qwen-proof",
+    "repo_id": "b8025dab932ad104e603a71cad833600bd25b13b90b2d6ae6560920465bfb912",
+    "contract_version": "1.0.0",
+    "charter_version": "1.1.0",
+    "owner": "ollama",
+    "workspace": {"mode": "disposable-proof"},
+    "git_checkpoint": {"required_after_verification": true},
+    "task": "You own exactly one formatting repair. Read src/task.js and test/format-edge.test.js. Run npm run test:all and use its actual failing output. Edit only formatTask in src/task.js so it trims title, owner, and status; defaults an absent or whitespace status to todo; lowercases a supplied status; defaults a whitespace-only owner to Unassigned; and throws the existing title-required error for a whitespace-only title. Do not modify normalizeTags or any test. Run npm run test:all again and finish only when it passes. Return one adapter action at a time.",
+    "allowed_read_paths": [
+      "src/task.js",
+      "test/format-edge.test.js"
+    ],
+    "allowed_edit_paths": [
+      "src/task.js"
+    ],
+    "allowed_commands": [
+      "npm run test:all"
+    ],
+    "required_successful_commands": [
+      "npm run test:all"
+    ],
+    "required_read_paths": [
+      "src/task.js",
+      "test/format-edge.test.js"
+    ],
+    "required_observed_failures": [
+      "npm run test:all"
+    ],
+    "require_change": true,
+    "forbidden_scope": ["all files except src/task.js", "normalizeTags", "all test files"],
+    "acceptance_criteria": ["formatTask satisfies every format-edge test", "only src/task.js changes"],
+    "escalation_conditions": ["required read/test evidence cannot be obtained", "adapter rejects the next action", "full test suite remains failing"]
+  }
+]

@@ -1,0 +1,75 @@
+{
+  "workers": {
+    "ollama": {
+      "enabled": true,
+      "model": "qwen2.5-coder:3b",
+      "base_url": "http://127.0.0.1:11434",
+      "timeout_seconds": 1800,
+      "options": {
+        "temperature": 0.15,
+        "num_ctx": 8192
+      }
+    },
+    "codex": {
+      "enabled": true,
+      "command": [
+        "C:\\Users\\tanne\\AppData\\Roaming\\npm\\codex.cmd",
+        "exec",
+        "--skip-git-repo-check",
+        "--output-last-message",
+        "{output_file}",
+        "-"
+      ],
+      "input_mode": "stdin",
+      "timeout_seconds": 1800
+    },
+    "claude": {
+      "enabled": true,
+      "command": [
+        "C:\\Users\\tanne\\AppData\\Roaming\\npm\\claude.cmd",
+        "-p",
+        "--output-format",
+        "text"
+      ],
+      "input_mode": "stdin",
+      "timeout_seconds": 1800
+    },
+    "grok": {
+      "enabled": true,
+      "command": [
+        "C:\\Users\\tanne\\.grok\\bin\\grok.exe",
+        "--no-auto-update",
+        "--prompt-file",
+        "{prompt_file}",
+        "--output-format",
+        "plain"
+      ],
+      "timeout_seconds": 1800
+    }
+  },
+  "project": {
+    "rules_file": ".builder/RULES.md",
+    "verify_commands": [],
+    "verify_timeout_seconds": 1200
+  },
+  "policy": {
+    "cloud_spend_mode": "conserve",
+    "cloud_lock": true,
+    "enforce_master_build_charter": true,
+    "local_first": true,
+    "foreman": "codex",
+    "architect": "claude",
+    "default_council_workers": ["codex", "ollama", "grok"],
+    "build_workers": ["ollama", "grok"],
+    "integration_owner": "codex",
+    "architecture_auditor": "claude",
+    "claude_auto_dispatch": false,
+    "claude_max_concurrent_advisories": 1,
+    "claude_max_output_chars": 4000,
+    "grok_is_final_grader": true,
+    "grok_final_grade_requires_fresh_session": true,
+    "cloud_escalation_only_on_failure": true,
+    "preferred_grade_to_ship": 95,
+    "max_council_output_chars_per_worker": 6000
+  }
+}
