@@ -152,6 +152,39 @@ class LocalQwenAdapterTests(unittest.TestCase):
         with self.assertRaisesRegex(AdapterError, "string old_text"):
             self.adapter.action_edit({"path": "src.js", "old_text": 4, "new_text": "new"})
 
+    def test_repair_sequence_accepts_a_small_anchored_patch(self):
+        packet = TaskPacket(
+            packet_id="patch-repair", task="repair", allowed_read_paths=("src.js",),
+            allowed_edit_paths=("src.js",), allowed_commands=("npm test",),
+            required_successful_commands=(), required_pre_edit_failure_commands=("npm test",),
+            require_change=True,
+        )
+        adapter = LocalQwenAdapter(AdapterConfig(repo=self.repo, event_path=self.events, packet=packet))
+        adapter.commands.append({"command": "npm test", "exit_code": 1})
+        adapter.inspected_commands.add("npm test")
+        adapter.assert_required_repair_sequence("patch")
+
+    def test_missing_owned_file_uses_create_as_the_next_action(self):
+        packet = TaskPacket(
+            packet_id="create-next", task="create owned file", allowed_read_paths=("src.js",),
+            allowed_edit_paths=("new.js",), allowed_create_paths=("new.js",), allowed_commands=(),
+            required_successful_commands=(), required_changed_paths=("new.js",),
+        )
+        adapter = LocalQwenAdapter(AdapterConfig(repo=self.repo, event_path=self.events, packet=packet))
+        self.assertEqual("create", adapter.next_required_action()["action"])
+        self.assertIn("do not use edit", adapter.next_action_instruction())
+
+    def test_tool_result_includes_small_patch_recovery_instruction(self):
+        packet = TaskPacket(
+            packet_id="patch-next", task="repair", allowed_read_paths=("src.js",),
+            allowed_edit_paths=("src.js",), allowed_commands=(), required_successful_commands=(),
+            required_changed_paths=("src.js",),
+        )
+        adapter = LocalQwenAdapter(AdapterConfig(repo=self.repo, event_path=self.events, packet=packet))
+        messages = [{"role": "system", "content": "protocol"}, {"role": "user", "content": "task"}]
+        adapter.append_tool_result(messages, False, "invalid", error="bad action")
+        self.assertIn("NEXT ACTION ONLY: patch src.js", messages[-1]["content"])
+
     def test_runs_an_allowed_command_and_inspects_real_result(self):
         result = self.adapter.action_command({"command": "git status --short"})
         self.assertEqual(0, result["exit_code"])

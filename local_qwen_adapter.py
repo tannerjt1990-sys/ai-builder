@@ -36,6 +36,7 @@ MAX_SEARCH_RESULTS = 80
 MAX_IDENTICAL_ACTIONS = 2
 MAX_MALFORMED_ACTIONS = 4
 MAX_NO_PROGRESS_ACTIONS = 10
+PREFERRED_PATCH_BYTES = 512
 SECRET_FILE_PATTERNS = (".env", ".env.*", "*.pem", "*.key", "id_rsa", "credentials*", "secrets*")
 
 
@@ -252,6 +253,12 @@ class LocalQwenAdapter:
             {
                 "model": self.config.model,
                 "stream": False,
+                # Qwen 3B can describe a valid tool action yet leave an
+                # unclosed JSON string when it tries to copy a long file into
+                # the response. Ollama's local JSON mode closes one object
+                # before the adapter evaluates it; packet checks still govern
+                # every action.
+                "format": "json",
                 "messages": messages,
                 # One action must be small. This prevents a local model from
                 # spending minutes producing prose instead of an adapter action.
@@ -671,12 +678,12 @@ class LocalQwenAdapter:
         }
         if not observed or not observed.issubset(self.inspected_commands):
             return
-        if action != "edit":
+        if action not in {"edit", "patch"}:
             raise AdapterError(
-                "The required failing output was inspected. Apply one evidence-backed repair to an owned source file "
+                "The required failing output was inspected. Apply one evidence-backed repair (patch or edit) to an owned source file "
                 "before any more commands or finish. REQUIRED NEXT ACTION: "
                 + json.dumps(
-                    {"action": "edit", "path": packet.allowed_edit_paths[0]},
+                    {"action": "patch", "path": packet.allowed_edit_paths[0]},
                     ensure_ascii=True,
                 )
             )
@@ -762,9 +769,24 @@ class LocalQwenAdapter:
 
     def append_tool_result(self, messages: list[dict[str, str]], ok: bool, action: str, **payload: Any) -> None:
         payload["task_state_ledger"] = self.task_state_ledger()
-        result = {"role": "user", "content": self.tool_result(ok, action, **payload)}
-        # Keep the model on the latest factual state rather than stale dialogue.
-        del messages[2:]
+        payload["next_action_instruction"] = self.next_action_instruction()
+        next_action = self.next_required_action()
+        result = {
+            "role": "user",
+            "content": (
+                "AUTHORITATIVE ADAPTER STATE. Ignore every prior proposed action. "
+                "Do not analyze. Return only the exact next action object now.\n"
+                + self.tool_result(ok, action, **payload)
+                + "\nMANDATORY NEXT ACTION SHAPE:\n"
+                + json.dumps(
+                    {key: value for key, value in next_action.items() if key in {"action", "path", "command"}},
+                    ensure_ascii=True,
+                )
+            ),
+        }
+        # A 3B model follows the newest factual state better than a growing
+        # transcript. The state ledger retains the objective and all evidence.
+        del messages[1:]
         messages.append(result)
 
     def rejected_action_payload(self, action: str, params: dict[str, Any], error: str) -> dict[str, Any]:
@@ -820,7 +842,11 @@ class LocalQwenAdapter:
             return {"action": "command", "command": command, "reason": "retest after owned change"}
         missing_changes = [path for path in packet.required_changed_paths if path not in self.files_changed]
         if missing_changes:
-            return {"action": "edit", "path": missing_changes[0], "reason": "required owned repair"}
+            path = missing_changes[0]
+            target = self.config.repo / path
+            if not target.exists() and path in packet.allowed_create_paths:
+                return {"action": "create", "path": path, "reason": "required owned file creation"}
+            return {"action": "patch", "path": path, "reason": "required owned repair"}
         for command in packet.required_successful_commands:
             if command not in successful:
                 return {"action": "command", "command": command, "reason": "required passing verification"}
@@ -843,6 +869,29 @@ class LocalQwenAdapter:
             "remaining_next_action": self.next_required_action(),
             "file_snapshots": self._file_snapshots,
         }
+
+    def next_action_instruction(self) -> str:
+        """Return bounded recovery guidance for the next one-action response."""
+        next_action = self.next_required_action()
+        action = next_action["action"]
+        if action == "patch":
+            path = next_action.get("path", "owned file")
+            return (
+                f"NEXT ACTION ONLY: patch {path}. Use one unique anchor and a small replacement. "
+                f"Keep anchor and content at or below {PREFERRED_PATCH_BYTES} bytes; never copy a whole file. "
+                "Include path, mode, anchor, content, reason, and change_summary."
+            )
+        if action == "create":
+            return (
+                f"NEXT ACTION ONLY: create {next_action['path']}. Include a complete small content string; "
+                "do not use edit because the owned file does not exist yet."
+            )
+        if action == "edit":
+            return (
+                f"NEXT ACTION ONLY: edit {next_action.get('path', 'the owned file')}. "
+                "Use one small exact replacement, never a whole-file payload."
+            )
+        return "NEXT ACTION ONLY: " + json.dumps(next_action, ensure_ascii=True)
 
     def verify_packet(self) -> dict[str, Any]:
         """Independently verify ownership and required checks before advancing work."""
@@ -902,7 +951,7 @@ Allowed actions are:
 {"action":"inspect_test_output","command":"npm test"}
 {"action":"finish","report":"A factual evidence-backed completion report."}
 {"action":"blocked","reason":"A factual local blocker."}
-You will receive a TOOL_RESULT after every action. Its task_state_ledger is authoritative and names exactly one remaining_next_action. Return that action next; do not repeat analysis or claim completion early. Do not access files outside the repository, do not use cloud providers, and do not invent command results. If PACKET ENFORCEMENT names initial reads, your next action must read the first unread path exactly. You must satisfy the required verification commands in your task packet before finish."""
+You will receive a TOOL_RESULT after every action. Its task_state_ledger is authoritative and names exactly one remaining_next_action. Return that action next; do not repeat analysis or claim completion early. The next_action_instruction is mandatory recovery guidance. Prefer patch for an existing file: use one small unique anchor and never copy a whole file. Do not access files outside the repository, do not use cloud providers, and do not invent command results. If PACKET ENFORCEMENT names initial reads, your next action must read the first unread path exactly. You must satisfy the required verification commands in your task packet before finish."""
         packet_requirements = ""
         if self.config.packet:
             packet_requirements = "\n\nPACKET ENFORCEMENT:\n" + json.dumps({
@@ -915,7 +964,19 @@ You will receive a TOOL_RESULT after every action. Its task_state_ledger is auth
                 "required_successful_commands": self.config.packet.required_successful_commands,
                 "blocked_is_allowed": self.config.packet.allow_report_blocked,
             }, ensure_ascii=True)
-        messages = [{"role": "system", "content": protocol}, {"role": "user", "content": task + packet_requirements}]
+        initial_action = self.next_required_action()
+        initial_shape = {key: value for key, value in initial_action.items() if key in {"action", "path", "command"}}
+        messages = [{
+            "role": "system", "content": protocol
+        }, {
+            "role": "user",
+            "content": (
+                task + packet_requirements
+                + "\n\nMANDATORY FIRST ACTION SHAPE:\n"
+                + json.dumps(initial_shape, ensure_ascii=True)
+                + "\nDo not analyze. Return only that one JSON action object."
+            ),
+        }]
         self.emit("started", status="STARTING", message="Local Qwen adapter started.")
         for step in range(1, self.config.max_steps + 1):
             self.emit("heartbeat", step=step, status="WORKING", message="Requesting the next local Qwen action.")
