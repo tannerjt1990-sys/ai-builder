@@ -535,3 +535,143 @@ class PanelContractTests(unittest.TestCase):
             server.shutdown()
             thread.join(timeout=5)
             server.server_close()
+
+    def test_run_plan_returns_buildable_read_only_plan(self):
+        directory, manifest = self.manifest("buildable-run", status="planned")
+        # Use a nonblank plan body distinct from the list/detail redaction fixture.
+        manifest["final_plan"] = "# Ready plan\n\nImplement the review endpoint."
+        (directory / "PLAN_MANIFEST.json").write_text(json.dumps(manifest), encoding="utf-8")
+
+        payload = panel.run_plan(directory)
+        self.assertEqual("buildable-run", payload["run_id"])
+        self.assertEqual(manifest["plan_id"], payload["plan_id"])
+        self.assertEqual(str(self.repo.resolve()), payload["repo"])
+        self.assertEqual("test task", payload["task"])
+        self.assertEqual("ollama", payload["selected_lead"])
+        self.assertEqual("planned", payload["status"])
+        self.assertEqual(manifest["created_at"], payload["created_at"])
+        self.assertTrue(payload["final_plan_valid"])
+        self.assertTrue(payload["buildable"])
+        self.assertEqual(manifest["final_plan"], payload["final_plan"])
+        self.assertNotIn("council_outputs", payload)
+
+        server = ThreadingHTTPServer(("127.0.0.1", 0), panel.PanelHandler)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        host, port = server.server_address
+        try:
+            conn = HTTPConnection(host, port, timeout=5)
+            conn.request("GET", "/api/runs/buildable-run/plan")
+            response = conn.getresponse()
+            body = json.loads(response.read().decode("utf-8"))
+            self.assertEqual(200, response.status)
+            self.assertEqual(payload, body)
+            conn.close()
+        finally:
+            server.shutdown()
+            thread.join(timeout=5)
+            server.server_close()
+
+    def test_run_plan_rejects_invalid_or_non_buildable_state(self):
+        directory, manifest = self.manifest("invalid-plan-run", status="plan_invalid")
+        manifest["final_plan_valid"] = False
+        manifest["final_plan"] = "not ready"
+        (directory / "PLAN_MANIFEST.json").write_text(json.dumps(manifest), encoding="utf-8")
+        with self.assertRaisesRegex(RuntimeError, "plan is not valid"):
+            panel.run_plan(directory)
+
+        directory, manifest = self.manifest("blank-plan-run", status="planned")
+        manifest["final_plan"] = "   "
+        (directory / "PLAN_MANIFEST.json").write_text(json.dumps(manifest), encoding="utf-8")
+        with self.assertRaisesRegex(RuntimeError, "incomplete or malformed"):
+            panel.run_plan(directory)
+
+        directory, manifest = self.manifest("bad-status-run", status="council_failed")
+        (directory / "PLAN_MANIFEST.json").write_text(json.dumps(manifest), encoding="utf-8")
+        with self.assertRaisesRegex(RuntimeError, "not in buildable state"):
+            panel.run_plan(directory)
+
+        directory, manifest = self.manifest("expired-plan-run", status="planned")
+        manifest["created_at"] = "2000-01-01T00:00:00"
+        (directory / "PLAN_MANIFEST.json").write_text(json.dumps(manifest), encoding="utf-8")
+        with self.assertRaisesRegex(RuntimeError, "plan expired"):
+            panel.run_plan(directory)
+
+        incomplete = panel.STATE_DIR / "incomplete-run"
+        incomplete.mkdir()
+
+        server = ThreadingHTTPServer(("127.0.0.1", 0), panel.PanelHandler)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        host, port = server.server_address
+        try:
+            for run_id, expected in (
+                ("invalid-plan-run", "plan is not valid"),
+                ("blank-plan-run", "plan is incomplete or malformed"),
+                ("bad-status-run", "plan not in buildable state: council_failed"),
+                ("expired-plan-run", "plan expired"),
+                ("incomplete-run", "plan is incomplete or malformed"),
+            ):
+                conn = HTTPConnection(host, port, timeout=5)
+                conn.request("GET", f"/api/runs/{run_id}/plan")
+                response = conn.getresponse()
+                body = json.loads(response.read().decode("utf-8"))
+                self.assertEqual(409, response.status, msg=run_id)
+                self.assertEqual({"error": expected}, body, msg=run_id)
+                conn.close()
+        finally:
+            server.shutdown()
+            thread.join(timeout=5)
+            server.server_close()
+
+    def test_run_plan_endpoint_missing_run_is_404(self):
+        server = ThreadingHTTPServer(("127.0.0.1", 0), panel.PanelHandler)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        host, port = server.server_address
+        try:
+            conn = HTTPConnection(host, port, timeout=5)
+            conn.request("GET", "/api/runs/does-not-exist/plan")
+            response = conn.getresponse()
+            body = json.loads(response.read().decode("utf-8"))
+            self.assertEqual(404, response.status)
+            self.assertEqual({"error": "run not found"}, body)
+            conn.close()
+        finally:
+            server.shutdown()
+            thread.join(timeout=5)
+            server.server_close()
+
+    def test_run_detail_still_omits_final_plan_and_council_outputs(self):
+        directory, manifest = self.manifest("detail-redaction-run", status="planned")
+        manifest["final_plan"] = "SECRET PLAN BODY"
+        manifest["council_outputs"] = {"ollama": "SECRET COUNCIL"}
+        (directory / "PLAN_MANIFEST.json").write_text(json.dumps(manifest), encoding="utf-8")
+
+        server = ThreadingHTTPServer(("127.0.0.1", 0), panel.PanelHandler)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        host, port = server.server_address
+        try:
+            conn = HTTPConnection(host, port, timeout=5)
+            conn.request("GET", "/api/runs/detail-redaction-run")
+            response = conn.getresponse()
+            detail = json.loads(response.read().decode("utf-8"))
+            self.assertEqual(200, response.status)
+            self.assertNotIn("final_plan", detail)
+            self.assertNotIn("council_outputs", detail)
+            self.assertTrue(detail["final_plan_valid"])
+            conn.close()
+
+            conn = HTTPConnection(host, port, timeout=5)
+            conn.request("GET", "/api/runs/detail-redaction-run/plan")
+            response = conn.getresponse()
+            plan = json.loads(response.read().decode("utf-8"))
+            self.assertEqual(200, response.status)
+            self.assertEqual("SECRET PLAN BODY", plan["final_plan"])
+            self.assertNotIn("council_outputs", plan)
+            conn.close()
+        finally:
+            server.shutdown()
+            thread.join(timeout=5)
+            server.server_close()

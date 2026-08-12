@@ -299,6 +299,60 @@ def plan_for(repo: Path, plan_id: str) -> tuple[Path, dict[str, Any]]:
     return path.parent, manifest
 
 
+def run_plan(directory: Path) -> dict[str, Any]:
+    """Return the explicit read-only plan for one run directory only.
+
+    Looks solely at that run's ``PLAN_MANIFEST.json`` — never scans other
+    repositories or run folders. Raises ``RuntimeError`` for incomplete,
+    invalid, expired, non-buildable, or malformed plan state.
+    """
+    manifest = safe_json(directory / "PLAN_MANIFEST.json")
+    if not manifest:
+        raise RuntimeError("plan is incomplete or malformed")
+
+    if not manifest.get("final_plan_valid"):
+        raise RuntimeError("plan is not valid")
+
+    final_plan = manifest.get("final_plan")
+    if not isinstance(final_plan, str) or not final_plan.strip():
+        raise RuntimeError("plan is incomplete or malformed")
+
+    plan_id = manifest.get("plan_id")
+    if not isinstance(plan_id, str) or not PLAN_ID_PATTERN.fullmatch(plan_id):
+        raise RuntimeError("plan is incomplete or malformed")
+
+    try:
+        repo = validate_repo(manifest.get("repo"))
+    except ValueError as exc:
+        raise RuntimeError("plan is incomplete or malformed") from exc
+
+    status = manifest.get("status")
+    if status not in {"planned", "approved"}:
+        raise RuntimeError(f"plan not in buildable state: {status}")
+
+    try:
+        created = dt.datetime.fromisoformat(str(manifest["created_at"]))
+    except (KeyError, TypeError, ValueError):
+        raise RuntimeError("plan has invalid creation time") from None
+    if dt.datetime.now(created.tzinfo) - created > dt.timedelta(days=7):
+        raise RuntimeError("plan expired")
+
+    task = manifest.get("task", "")
+    selected_lead = manifest.get("selected_lead", "")
+    return {
+        "run_id": directory.name,
+        "plan_id": plan_id,
+        "repo": str(repo),
+        "task": task if isinstance(task, str) else str(task),
+        "selected_lead": selected_lead if isinstance(selected_lead, str) else str(selected_lead or ""),
+        "status": status,
+        "created_at": manifest["created_at"] if isinstance(manifest.get("created_at"), str) else str(manifest["created_at"]),
+        "final_plan_valid": True,
+        "buildable": True,
+        "final_plan": final_plan,
+    }
+
+
 def start_job(command: list[str], kind: str, repo: Path, plan_id: str | None = None) -> dict[str, Any]:
     global _active_job
     with _job_lock:
@@ -499,6 +553,11 @@ class PanelHandler(BaseHTTPRequestHandler):
                 detail.pop("final_plan", None)
                 detail["incomplete"] = False
                 return self.send_json(200, detail)
+            if len(parts) == 4 and parts[3] == "plan":
+                try:
+                    return self.send_json(200, run_plan(directory))
+                except RuntimeError as exc:
+                    return json_error(self, 409, str(exc))
             if len(parts) == 4 and parts[3] == "events":
                 try:
                     after = max(int(query.get("after", ["0"])[0]), 0)
