@@ -82,6 +82,7 @@ class TaskPacket:
     workspace: dict[str, str] | None = None
     git_checkpoint: dict[str, bool] | None = None
     allow_report_blocked: bool = False
+    memory_tags: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -197,7 +198,7 @@ class LocalQwenAdapter:
         if not packet:
             return
         relative = self.relative_path(path)
-        allowed = packet.allowed_edit_paths if action == "edit" else packet.allowed_read_paths
+        allowed = packet.allowed_edit_paths if action in {"edit", "patch"} else packet.allowed_read_paths
         if relative not in allowed:
             raise AdapterError(
                 f"Packet {packet.packet_id} does not permit {action} on '{relative}'."
@@ -241,7 +242,8 @@ class LocalQwenAdapter:
         return {
             "read_file": "read", "list_files": "list", "search_files": "search",
             "create_file": "create", "write_file": "create", "replace_text": "edit",
-            "edit_file": "edit", "run_command": "command", "run_tests": "command",
+            "edit_file": "edit", "patch_file": "patch", "apply_patch": "patch",
+            "run_command": "command", "run_tests": "command",
             "report_completion": "finish", "report_blocked": "blocked",
         }.get(action, action)
 
@@ -392,9 +394,80 @@ class LocalQwenAdapter:
             result.update({"reason": reason, "change_summary": change_summary})
         return result
 
+    def action_patch(self, params: dict[str, Any]) -> dict[str, Any]:
+        """Apply one small, anchored change without requiring a full-file payload.
+
+        This is deliberately narrower than a general diff tool: the anchor must
+        occur exactly once in a file the packet owns, and any content removal
+        still requires explicit packet approval.
+        """
+        path = self.repo_path(params.get("path"))
+        anchor, content = params.get("anchor"), params.get("content")
+        mode = params.get("mode", "replace")
+        reason, change_summary = params.get("reason"), params.get("change_summary")
+        if not path.is_file():
+            raise AdapterError("Patch target is not an existing file inside the repository.")
+        self.assert_packet_path_allowed(path, "patch")
+        self.assert_not_secret(path)
+        self.assert_pre_edit_requirements()
+        if not isinstance(anchor, str) or not anchor or len(anchor.encode("utf-8")) > 4096:
+            raise AdapterError("Patch requires a non-empty anchor of at most 4096 bytes.")
+        if not isinstance(content, str) or len(content.encode("utf-8")) > 4096:
+            raise AdapterError("Patch requires content of at most 4096 bytes.")
+        if mode not in {"replace", "insert_before", "insert_after"}:
+            raise AdapterError("Patch mode must be replace, insert_before, or insert_after.")
+        if self.config.packet and self.config.packet.required_changed_paths and (
+            not isinstance(reason, str) or not reason.strip() or not isinstance(change_summary, str) or not change_summary.strip()
+        ):
+            raise AdapterError("Patch intent requires non-empty reason and change_summary fields.")
+        current = path.read_text(encoding="utf-8")
+        if len(current.encode("utf-8")) > MAX_EDIT_BYTES:
+            raise AdapterError("Patch target exceeds the 128 KiB adapter limit.")
+        matches = current.count(anchor)
+        if matches != 1:
+            raise AdapterError(f"Patch anchor must match exactly once; found {matches} matches.")
+        relative = self.relative_path(path)
+        approved_removal = (
+            bool(self.config.packet)
+            and (relative, anchor) in self.config.packet.approved_content_removals
+        )
+        if mode == "replace" and len(content) < len(anchor) and not approved_removal:
+            raise ApprovalRequired("Replacing content with fewer bytes requires explicit user approval.")
+        replacement = {
+            "replace": content,
+            "insert_before": content + anchor,
+            "insert_after": anchor + content,
+        }[mode]
+        changed = current.replace(anchor, replacement, 1)
+        if changed == current:
+            raise AdapterError("Patch would not change file content; inspect the current file and make an evidence-backed change.")
+        if not changed.strip():
+            raise ApprovalRequired("Emptying a file requires user approval.")
+        path.write_text(changed, encoding="utf-8", newline="\n")
+        self.files_changed.add(relative)
+        self._file_snapshots[relative] = changed[:4096]
+        self._require_retest_after_mutation()
+        result = {"path": relative, "mode": mode, "approved_removal": approved_removal}
+        if self.config.packet and self.config.packet.required_changed_paths:
+            result.update({"reason": reason, "change_summary": change_summary})
+        return result
+
     def _require_retest_after_mutation(self) -> None:
         if self.config.packet:
             self._pending_retest_commands.update(self.config.packet.required_retest_after_edit_commands)
+
+    def auto_verify_after_mutation(self) -> list[dict[str, Any]]:
+        """Run only exact packet-approved checks immediately after a mutation.
+
+        Qwen 3B can complete a bounded edit yet repeat that edit instead of
+        advancing to its required check.  The adapter owns this safety gate, so
+        a changed file is never left unverified while the model loops.
+        """
+        results: list[dict[str, Any]] = []
+        for command in sorted(self._pending_retest_commands):
+            result = self.action_command({"command": command})
+            results.append(result)
+        return results
 
     def action_command(self, params: dict[str, Any]) -> dict[str, Any]:
         command = params.get("command")
@@ -420,10 +493,16 @@ class LocalQwenAdapter:
             ("git", "diff"),
             ("git", "diff", "--stat"),
         }
+        safe_python_unittest = (
+            len(argv) >= 4
+            and argv[0].lower() in {"python", "python.exe"}
+            and argv[1:3] == ["-m", "unittest"]
+            and all(re.fullmatch(r"[A-Za-z0-9_:.\\/-]+", part) is not None for part in argv[3:])
+        )
         allowed_text = set(self.config.packet.allowed_commands) if self.config.packet else {
             "npm test", "npm run test:edge", "npm run test:all", "git status --short", "git diff", "git diff --stat",
         }
-        if command not in allowed_text or not (safe_npm or safe_git):
+        if command not in allowed_text or not (safe_npm or safe_git or safe_python_unittest):
             raise AdapterError(
                 "Command is outside the local proof allowlist. Exact approved commands: "
                 + ", ".join(sorted(allowed_text))
@@ -634,6 +713,8 @@ class LocalQwenAdapter:
             candidates = ["npm.cmd", "npm", r"C:\Program Files\nodejs\npm.cmd"]
         elif name == "git":
             candidates = ["git.exe", "git", r"C:\Program Files\Git\cmd\git.exe"]
+        elif name.lower() in {"python", "python.exe"}:
+            candidates = [sys.executable, "python.exe", "python"]
         else:
             candidates = [name]
         for candidate in candidates:
@@ -653,6 +734,7 @@ class LocalQwenAdapter:
             "search": self.action_search,
             "create": self.action_create,
             "edit": self.action_edit,
+            "patch": self.action_patch,
             "command": self.action_command,
             "inspect_test_output": self.action_inspect_test_output,
         }
@@ -815,6 +897,7 @@ Allowed actions are:
 {"action":"search","path":".","query":"text to find"}
 {"action":"create","path":"relative/new-file","content":"new file text"}
 {"action":"edit","path":"relative/file","old_text":"exact existing text","new_text":"replacement","reason":"evidence-based diagnosis","change_summary":"what this edit fixes"}
+{"action":"patch","path":"relative/file","mode":"replace|insert_before|insert_after","anchor":"small exact text occurring once","content":"replacement or inserted text","reason":"evidence-based diagnosis","change_summary":"what this patch fixes"}
 {"action":"command","command":"npm test"}
 {"action":"inspect_test_output","command":"npm test"}
 {"action":"finish","report":"A factual evidence-backed completion report."}
@@ -913,6 +996,16 @@ You will receive a TOOL_RESULT after every action. Its task_state_ledger is auth
                     return self.summary(completed=False, reason=reason)
             else:
                 self._no_progress_actions = 0
+            if action in {"create", "edit", "patch"}:
+                auto_results = self.auto_verify_after_mutation()
+                if auto_results:
+                    self.emit(
+                        "auto_verification",
+                        step=step,
+                        status="WORKING",
+                        message="Ran exact packet-approved verification immediately after mutation.",
+                        results=auto_results,
+                    )
         reason = f"Worker exceeded the {self.config.max_steps}-step limit."
         self.emit("blocked", status="STALLED", message=reason)
         return self.summary(completed=False, reason=reason)

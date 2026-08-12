@@ -1,0 +1,324 @@
+import hashlib
+import io
+import json
+import tempfile
+import threading
+import unittest
+from http.client import HTTPConnection
+from http.server import ThreadingHTTPServer
+from pathlib import Path
+from unittest import mock
+
+import panel
+from builder_memory import BuilderMemory
+
+
+class _FakeProcess:
+    def __init__(self, code=None):
+        self._code = code
+
+    def poll(self):
+        return self._code
+
+
+class PanelContractTests(unittest.TestCase):
+    def setUp(self):
+        self.tempdir = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tempdir.cleanup)
+        self.old_state = panel.STATE_DIR
+        self.old_job = panel._active_job
+        panel.STATE_DIR = Path(self.tempdir.name) / "state"
+        panel.STATE_DIR.mkdir()
+        panel._active_job = None
+        self.repo = Path(self.tempdir.name) / "repo"
+        self.repo.mkdir()
+
+    def tearDown(self):
+        active = panel._active_job
+        if active and active is not self.old_job:
+            handle = active.get("log_handle")
+            if handle and not handle.closed:
+                handle.close()
+        panel.STATE_DIR = self.old_state
+        panel._active_job = self.old_job
+
+    def manifest(self, name="run", status="planned"):
+        directory = panel.STATE_DIR / name
+        directory.mkdir()
+        value = {
+            "run_id": name, "plan_id": "123e4567-e89b-12d3-a456-426614174000",
+            "repo_id": hashlib.sha256(str(self.repo.resolve()).encode("utf-8")).hexdigest(),
+            "repo": str(self.repo.resolve()), "status": status,
+            "created_at": "2026-08-11T10:00:00", "task": "test task",
+            "selected_lead": "ollama", "final_plan_valid": True,
+            "council_outputs": {"ollama": "hidden"}, "final_plan": "hidden",
+        }
+        (directory / "PLAN_MANIFEST.json").write_text(json.dumps(value), encoding="utf-8")
+        return directory, value
+
+    def activate_job(self, job_id="panel-test-job", running=True):
+        handle = io.StringIO()
+        panel._active_job = {
+            "job_id": job_id,
+            "kind": "plan",
+            "repo": str(self.repo),
+            "plan_id": None,
+            "process": _FakeProcess(None if running else 0),
+            "log_path": str(panel.STATE_DIR / "job.log"),
+            "started_at": "2026-08-11T10:00:00",
+            "log_handle": handle,
+        }
+        return job_id
+
+    def test_list_runs_filters_manifest_blobs(self):
+        self.manifest()
+        summary = panel.list_runs()[0]
+        self.assertEqual("run", summary["run_id"])
+        self.assertTrue(summary["final_plan_valid"])
+        self.assertNotIn("final_plan", summary)
+
+    def test_list_runs_excludes_internal_state_directories(self):
+        self.manifest("governed-run")
+        for name in ("memory", "job-guard", "handoffs"):
+            directory = panel.STATE_DIR / name
+            directory.mkdir()
+            (directory / "events.jsonl").write_text('{"internal":true}\n', encoding="utf-8")
+
+        self.assertEqual(["governed-run"], [run["run_id"] for run in panel.list_runs()])
+
+    def test_events_are_incremental(self):
+        directory, _ = self.manifest()
+        (directory / "events.jsonl").write_text(
+            '{"worker":"ollama"}\nnot-json\n{"worker":"foreman"}\n', encoding="utf-8"
+        )
+        events, total = panel.read_events(directory, 1)
+        self.assertEqual(3, total)
+        self.assertEqual(["foreman"], [event["worker"] for event in events])
+
+    def test_plan_identity_requires_exact_repository(self):
+        self.manifest()
+        directory, manifest = panel.plan_for(self.repo, "123e4567-e89b-12d3-a456-426614174000")
+        self.assertEqual("run", directory.name)
+        self.assertEqual("planned", manifest["status"])
+        other = Path(self.tempdir.name) / "other"
+        other.mkdir()
+        with self.assertRaises(FileNotFoundError):
+            panel.plan_for(other, "123e4567-e89b-12d3-a456-426614174000")
+
+    def test_run_dir_rejects_traversal(self):
+        self.assertIsNone(panel.run_dir("../run"))
+
+    def test_artifact_allowlist_excludes_manifest(self):
+        self.assertNotIn("PLAN_MANIFEST.json", panel.ARTIFACT_ALLOWLIST)
+
+    def test_memory_profile_is_read_only_and_returns_only_evidence_counts(self):
+        memory = BuilderMemory(panel.STATE_DIR / "memory")
+        memory.record_packet_outcome(
+            {
+                "completed": True,
+                "verification": {"passed": True},
+                "files_changed": ["ui/src/styles.css"],
+                "commands": [{"command": "npm run build", "exit_code": 0}],
+            },
+            source_run_id="panel-memory-run", packet_id="panel-memory-packet", worker="ollama",
+        )
+        profile = panel.memory_profile("ollama")
+        self.assertEqual("ollama", profile["worker"])
+        self.assertEqual(1, profile["attempts"])
+        self.assertEqual(1, profile["verified_completions"])
+        self.assertEqual(1.0, profile["local_completion_rate"])
+        with self.assertRaisesRegex(ValueError, "memory worker"):
+            panel.memory_profile("foreman")
+
+    def test_memory_profile_endpoint_validates_worker(self):
+        server = ThreadingHTTPServer(("127.0.0.1", 0), panel.PanelHandler)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        host, port = server.server_address
+        try:
+            conn = HTTPConnection(host, port, timeout=5)
+            conn.request("GET", "/api/memory/profiles/ollama")
+            response = conn.getresponse()
+            profile = json.loads(response.read().decode("utf-8"))
+            self.assertEqual(200, response.status)
+            self.assertEqual(0, profile["attempts"])
+            self.assertIsNone(profile["local_completion_rate"])
+            conn.close()
+
+            conn = HTTPConnection(host, port, timeout=5)
+            conn.request("GET", "/api/memory/profiles/foreman")
+            response = conn.getresponse()
+            self.assertEqual(400, response.status)
+            self.assertEqual({"error": "memory worker is invalid"}, json.loads(response.read().decode("utf-8")))
+            conn.close()
+        finally:
+            server.shutdown()
+            thread.join(timeout=5)
+            server.server_close()
+
+    def test_capabilities_idle_disables_all_actions(self):
+        payload = panel.job_capabilities()
+        self.assertIsNone(payload["job_id"])
+        self.assertEqual(
+            {
+                "pause": False,
+                "resume": False,
+                "stop": False,
+                "replan": False,
+                "grade_now": False,
+                "ask_worker": False,
+            },
+            payload["actions"],
+        )
+        self.assertEqual("no active job to stop", payload["reasons"]["stop"])
+        self.assertEqual("active CLI does not support cooperative pause", payload["reasons"]["pause"])
+        self.assertEqual("active CLI does not support cooperative pause", payload["reasons"]["resume"])
+        self.assertEqual("replan dispatch is not implemented yet", payload["reasons"]["replan"])
+        self.assertEqual("no governed grade packet is active", payload["reasons"]["grade_now"])
+        self.assertEqual("no active job to queue a message", payload["reasons"]["ask_worker"])
+        for action, enabled in payload["actions"].items():
+            if not enabled:
+                self.assertIn(action, payload["reasons"])
+                self.assertTrue(payload["reasons"][action])
+
+    def test_capabilities_active_job_allows_stop_and_durable_message_queue(self):
+        job_id = self.activate_job("panel-active-1", running=True)
+        payload = panel.job_capabilities()
+        self.assertEqual(job_id, payload["job_id"])
+        self.assertTrue(payload["actions"]["stop"])
+        self.assertTrue(payload["actions"]["ask_worker"])
+        self.assertNotIn("stop", payload["reasons"])
+        self.assertNotIn("ask_worker", payload["reasons"])
+        for action in ("pause", "resume", "replan", "grade_now"):
+            self.assertFalse(payload["actions"][action], msg=action)
+            self.assertIn(action, payload["reasons"])
+            self.assertTrue(payload["reasons"][action])
+
+    def test_capabilities_endpoint_idle_and_active(self):
+        server = ThreadingHTTPServer(("127.0.0.1", 0), panel.PanelHandler)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        host, port = server.server_address
+        try:
+            conn = HTTPConnection(host, port, timeout=5)
+            conn.request("GET", "/api/jobs/current/capabilities")
+            response = conn.getresponse()
+            idle = json.loads(response.read().decode("utf-8"))
+            self.assertEqual(200, response.status)
+            self.assertIsNone(idle["job_id"])
+            self.assertFalse(idle["actions"]["stop"])
+            self.assertFalse(idle["actions"]["pause"])
+            conn.close()
+
+            job_id = self.activate_job("panel-http-active", running=True)
+            conn = HTTPConnection(host, port, timeout=5)
+            conn.request("GET", "/api/jobs/current/capabilities")
+            response = conn.getresponse()
+            active = json.loads(response.read().decode("utf-8"))
+            self.assertEqual(200, response.status)
+            self.assertEqual(job_id, active["job_id"])
+            self.assertTrue(active["actions"]["stop"])
+            self.assertFalse(active["actions"]["replan"])
+            self.assertTrue(active["actions"]["ask_worker"])
+            conn.close()
+        finally:
+            server.shutdown()
+            thread.join(timeout=5)
+            server.server_close()
+
+    def test_queue_message_persists_matching_event_and_inbox_envelope(self):
+        run_id = self.activate_job("panel-message-active")
+        directory = panel.STATE_DIR / run_id
+        directory.mkdir()
+        result = panel.queue_message(run_id, "Check the current test failure.", "ollama")
+        self.assertEqual("queued", result["status"])
+        event = json.loads((directory / "events.jsonl").read_text(encoding="utf-8").strip())
+        envelope = json.loads((directory / "control_inbox.jsonl").read_text(encoding="utf-8").strip())
+        self.assertEqual(event, envelope)
+        self.assertEqual(result["message_id"], event["message_id"])
+        self.assertEqual("user", event["worker"])
+        self.assertEqual("queued", event["status"])
+        self.assertEqual("ollama", event["recipient"])
+
+    def test_message_endpoint_validates_and_rejects_inactive_or_mismatched_runs(self):
+        server = ThreadingHTTPServer(("127.0.0.1", 0), panel.PanelHandler)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        host, port = server.server_address
+        try:
+            conn = HTTPConnection(host, port, timeout=5)
+            conn.request("POST", "/api/runs/panel-missing/messages", body=json.dumps({"text": "hello"}), headers={"Content-Type": "application/json"})
+            response = conn.getresponse()
+            self.assertEqual(409, response.status)
+            self.assertEqual({"error": "run is not active; message was not queued"}, json.loads(response.read().decode("utf-8")))
+            conn.close()
+
+            run_id = self.activate_job("panel-message-http")
+            (panel.STATE_DIR / run_id).mkdir()
+            conn = HTTPConnection(host, port, timeout=5)
+            conn.request("POST", f"/api/runs/{run_id}/messages", body=json.dumps({"text": "  ", "recipient": "unknown"}), headers={"Content-Type": "application/json"})
+            response = conn.getresponse()
+            self.assertEqual(400, response.status)
+            self.assertEqual({"error": "text must contain 1 to 1000 characters"}, json.loads(response.read().decode("utf-8")))
+            conn.close()
+
+            conn = HTTPConnection(host, port, timeout=5)
+            conn.request("POST", f"/api/runs/{run_id}/messages", body=json.dumps({"text": "queued work", "recipient": "grok"}), headers={"Content-Type": "application/json"})
+            response = conn.getresponse()
+            self.assertEqual(202, response.status)
+            self.assertEqual("queued", json.loads(response.read().decode("utf-8"))["status"])
+            conn.close()
+        finally:
+            server.shutdown()
+            thread.join(timeout=5)
+            server.server_close()
+
+    def test_panel_error_shape_invariant(self):
+        handler = mock.Mock()
+        panel.json_error(handler, 404, "route not found")
+        handler.send_json.assert_called_once_with(404, {"error": "route not found"})
+
+        server = ThreadingHTTPServer(("127.0.0.1", 0), panel.PanelHandler)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        host, port = server.server_address
+        try:
+            conn = HTTPConnection(host, port, timeout=5)
+            conn.request("GET", "/api/does-not-exist")
+            response = conn.getresponse()
+            body = json.loads(response.read().decode("utf-8"))
+            self.assertEqual(404, response.status)
+            self.assertEqual({"error": "route not found"}, body)
+            conn.close()
+        finally:
+            server.shutdown()
+            thread.join(timeout=5)
+            server.server_close()
+
+    def test_start_job_propagates_job_id_as_single_run_id_arg(self):
+        fake_process = mock.Mock()
+        fake_process.poll.return_value = None
+        command = ["python", str(panel.BUILDER_PATH), "plan", "do work", "--repo", str(self.repo), "--lead", "auto"]
+        with mock.patch("panel.subprocess.Popen", return_value=fake_process) as popen:
+            result = panel.start_job(command, "plan", self.repo)
+        job_id = result["job_id"]
+        self.assertTrue(job_id.startswith("panel-"))
+        self.assertTrue(job_id.endswith("-plan"))
+        self.assertEqual("started", result["status"])
+
+        argv = popen.call_args.args[0]
+        kwargs = popen.call_args.kwargs
+        self.assertEqual(1, argv.count("--run-id"))
+        self.assertEqual(job_id, argv[argv.index("--run-id") + 1])
+        self.assertEqual(command + ["--run-id", job_id], argv)
+        self.assertFalse(kwargs.get("shell", True))
+        self.assertTrue((panel.STATE_DIR / job_id / "panel_job.log").is_file())
+
+    def test_start_job_single_flight_rejects_second_active_job(self):
+        fake_process = mock.Mock()
+        fake_process.poll.return_value = None
+        with mock.patch("panel.subprocess.Popen", return_value=fake_process):
+            first = panel.start_job(["python", "builder.py", "plan", "one"], "plan", self.repo)
+            with self.assertRaises(RuntimeError) as raised:
+                panel.start_job(["python", "builder.py", "plan", "two"], "plan", self.repo)
+        self.assertEqual(first["job_id"], str(raised.exception))

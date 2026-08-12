@@ -1,0 +1,27 @@
+[
+  {
+    "packet_id": "qwen-close-capability-test-server-v1",
+    "plan_id": "panel-react-build-v1",
+    "repo_id": "17d6241550323458377bf5e97fe431acb38514f28c79811871efecd366dd5d3a",
+    "contract_version": "1.0.0",
+    "charter_version": "1.2.0",
+    "owner": "ollama",
+    "workspace": {"mode": "isolated-foreman-tests"},
+    "git_checkpoint": {"required_after_verification": true},
+    "task": "Read tests/test_panel.py. In only test_capabilities_endpoint_idle_and_active, use the patch action to insert server.server_close() immediately after the existing thread.join(timeout=5) inside that test's finally block. Do not alter the other HTTP test. Do not delete or replace any existing content. The reason is to close the test-owned server socket and eliminate its ResourceWarning. The adapter will run the exact panel test command immediately after your patch. Finish with factual evidence.",
+    "allowed_read_paths": ["tests/test_panel.py"],
+    "allowed_edit_paths": ["tests/test_panel.py"],
+    "allowed_list_paths": ["."],
+    "allowed_search_paths": ["."],
+    "allowed_commands": ["python -m unittest tests.test_panel -v", "git diff"],
+    "required_successful_commands": ["python -m unittest tests.test_panel -v"],
+    "required_read_paths": ["tests/test_panel.py"],
+    "required_initial_read_paths": ["tests/test_panel.py"],
+    "required_changed_paths": ["tests/test_panel.py"],
+    "required_retest_after_edit_commands": ["python -m unittest tests.test_panel -v"],
+    "require_change": true,
+    "forbidden_scope": ["all files except tests/test_panel.py", "content deletion", "other HTTP test", "network access", "cloud providers"],
+    "acceptance_criteria": ["the capability endpoint test closes its test server", "the unrelated error-shape test remains untouched", "panel tests pass"],
+    "escalation_conditions": ["Qwen cannot issue the one bounded patch", "the exact panel test command fails after the patch"]
+  }
+]

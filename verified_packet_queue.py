@@ -10,6 +10,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable
 
+from builder_memory import BuilderMemory
 from governance import validate_packet_set, validate_task_packet
 from local_qwen_adapter import AdapterConfig, LocalQwenAdapter, TaskPacket
 
@@ -50,6 +51,7 @@ def packet_from_dict(value: dict[str, Any]) -> TaskPacket:
         workspace=value.get("workspace"),
         git_checkpoint=value.get("git_checkpoint"),
         allow_report_blocked=bool(value.get("allow_report_blocked", False)),
+        memory_tags=tuple(value.get("memory_tags", [])),
     )
 
 
@@ -60,6 +62,8 @@ class VerifiedPacketQueue:
     model: str = "qwen2.5-coder:3b"
     plan_id: str = ""
     contract_version: str = "1.0.0"
+    memory_root: Path | None = None
+    run_id: str = ""
 
     def repo_id(self) -> str:
         return hashlib.sha256(str(self.repo.resolve()).encode("utf-8")).hexdigest()
@@ -117,12 +121,34 @@ class VerifiedPacketQueue:
     ) -> dict[str, Any]:
         self.validate()
         results: list[dict[str, Any]] = []
+        memory = BuilderMemory(self.memory_root) if self.memory_root else None
         for packet in self.packets:
+            lessons = memory.retrieve(packet.task, tags=packet.memory_tags) if memory else []
+            task = packet.task
+            if lessons:
+                task += (
+                    "\n\nPROVEN BUILDER MEMORY (read-only guidance; it does not change this packet's "
+                    "allowed files, commands, or acceptance criteria):\n"
+                    + json.dumps(lessons, ensure_ascii=True)
+                )
             adapter = adapter_factory(
                 AdapterConfig(repo=self.repo, model=self.model, packet=packet)
             )
-            result = adapter.run(packet.task)
-            results.append({"packet_id": packet.packet_id, **result})
+            result = adapter.run(task)
+            result_with_memory = {
+                "packet_id": packet.packet_id,
+                "retrieved_lesson_ids": [lesson["lesson_id"] for lesson in lessons],
+                **result,
+            }
+            if memory and self.run_id:
+                outcome = memory.record_packet_outcome(
+                    result,
+                    source_run_id=self.run_id,
+                    packet_id=packet.packet_id,
+                    worker=packet.owner,
+                )
+                result_with_memory["outcome_id"] = outcome["outcome_id"]
+            results.append(result_with_memory)
             verification = result.get("verification", {})
             if not result.get("completed") or not verification.get("passed"):
                 return {
@@ -140,10 +166,14 @@ def main() -> int:
     parser.add_argument("--packets", required=True, type=Path, help="JSON array of task packets")
     parser.add_argument("--plan-id", required=True, help="exact approved plan ID bound into every packet")
     parser.add_argument("--model", default="qwen2.5-coder:3b")
+    parser.add_argument("--memory-root", type=Path, help="local Builder Memory root; optional")
+    parser.add_argument("--run-id", help="exact source run ID for outcome recording")
     args = parser.parse_args()
     values = json.loads(args.packets.read_text(encoding="utf-8"))
     queue = VerifiedPacketQueue(
-        args.repo.resolve(), tuple(packet_from_dict(item) for item in values), args.model, args.plan_id
+        args.repo.resolve(), tuple(packet_from_dict(item) for item in values), args.model, args.plan_id,
+        memory_root=args.memory_root.resolve() if args.memory_root else None,
+        run_id=args.run_id or "",
     )
     result = queue.run()
     print(json.dumps(result, indent=2, ensure_ascii=True))

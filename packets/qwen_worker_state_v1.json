@@ -1,0 +1,30 @@
+[
+  {
+    "packet_id": "qwen-worker-state-v1",
+    "plan_id": "panel-react-build-v1",
+    "repo_id": "0add2865a96378a4bf4b5cef8a8b5c81018987e18055603915cb8f432eaea9b0",
+    "contract_version": "1.0.0",
+    "charter_version": "1.2.0",
+    "owner": "ollama",
+    "workspace": {"mode": "isolated-ui-package"},
+    "git_checkpoint": {"required_after_verification": true},
+    "task": "Read src/workerState.ts and src/workerState.test.ts in order. Run npm run test:worker-state. Inspect its actual failure. Edit only src/workerState.ts so deriveWorkerStatus returns pending for unseen workers, working for recent non-terminal events, completed for completed, failed for failed or blocked, and stalled when a non-terminal latest event is older than 30 seconds. Use only the latest event for the named worker. Rerun npm run test:worker-state. Finish with factual evidence and exactly one adapter action at a time.",
+    "allowed_read_paths": ["src/workerState.ts", "src/workerState.test.ts"],
+    "allowed_edit_paths": ["src/workerState.ts"],
+    "allowed_list_paths": ["."],
+    "allowed_search_paths": ["."],
+    "allowed_commands": ["npm run test:worker-state", "git status --short", "git diff"],
+    "required_successful_commands": ["npm run test:worker-state"],
+    "required_observed_failures": ["npm run test:worker-state"],
+    "required_read_paths": ["src/workerState.ts", "src/workerState.test.ts"],
+    "required_initial_read_paths": ["src/workerState.ts", "src/workerState.test.ts"],
+    "required_pre_edit_failure_commands": ["npm run test:worker-state"],
+    "required_inspected_commands": ["npm run test:worker-state"],
+    "required_changed_paths": ["src/workerState.ts"],
+    "required_retest_after_edit_commands": ["npm run test:worker-state"],
+    "require_change": true,
+    "forbidden_scope": ["tests", "all files except src/workerState.ts", "network access", "cloud providers"],
+    "acceptance_criteria": ["all worker states derive from real event timestamps", "only the owned source file changes", "targeted test passes"],
+    "escalation_conditions": ["Qwen repeats an unsafe action", "Qwen cannot pass the target test after a bounded evidence-based attempt"]
+  }
+]

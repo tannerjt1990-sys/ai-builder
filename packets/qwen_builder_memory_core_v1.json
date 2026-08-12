@@ -1,0 +1,31 @@
+[
+  {
+    "packet_id": "qwen-builder-memory-core-v1",
+    "plan_id": "builder-memory-v1",
+    "repo_id": "17d6241550323458377bf5e97fe431acb38514f28c79811871efecd366dd5d3a",
+    "contract_version": "1.0.0",
+    "charter_version": "1.2.0",
+    "owner": "ollama",
+    "workspace": {"mode": "isolated-local-module"},
+    "git_checkpoint": {"required_after_verification": true},
+    "task": "CONTRACT_VERSION: Builder Memory Contract v1.0.0. CHARTER_VERSION: 1.2.0. Read BUILDER_MEMORY_CONTRACT_v1.md and tests/test_builder_memory.py in that order. Run exactly the required test command and inspect the actual failure. Create only builder_memory.py. Implement BuilderMemory and MemoryValidationError so all supplied tests pass: append-only local lessons, only proven lessons with real successful evidence are accepted, traversal evidence is refused, retrieval returns only safe proven fields, ranks tag relevance, and never returns more than five. Do not modify the contract or tests. Rerun the exact test command. Take exactly one adapter action at a time and finish only with factual evidence.",
+    "allowed_read_paths": ["BUILDER_MEMORY_CONTRACT_v1.md", "tests/test_builder_memory.py"],
+    "allowed_edit_paths": [],
+    "allowed_create_paths": ["builder_memory.py"],
+    "allowed_list_paths": ["."],
+    "allowed_search_paths": ["."],
+    "allowed_commands": ["python -m unittest tests.test_builder_memory -v", "git status --short", "git diff"],
+    "required_successful_commands": ["python -m unittest tests.test_builder_memory -v"],
+    "required_observed_failures": ["python -m unittest tests.test_builder_memory -v"],
+    "required_read_paths": ["BUILDER_MEMORY_CONTRACT_v1.md", "tests/test_builder_memory.py"],
+    "required_initial_read_paths": ["BUILDER_MEMORY_CONTRACT_v1.md", "tests/test_builder_memory.py"],
+    "required_pre_edit_failure_commands": ["python -m unittest tests.test_builder_memory -v"],
+    "required_inspected_commands": ["python -m unittest tests.test_builder_memory -v"],
+    "required_changed_paths": ["builder_memory.py"],
+    "required_retest_after_edit_commands": ["python -m unittest tests.test_builder_memory -v"],
+    "require_change": true,
+    "forbidden_scope": ["tests", "contracts", "all files except the new builder_memory.py", "network access", "cloud providers"],
+    "acceptance_criteria": ["lessons are local and append-only", "unverified or traversing evidence is rejected", "only safe proven lessons can be retrieved", "targeted tests pass"],
+    "escalation_conditions": ["Qwen cannot create the module and pass the bounded tests after evidence-based retries", "Qwen attempts to edit a forbidden path", "required verification remains failing"]
+  }
+]

@@ -82,6 +82,34 @@ class LocalQwenAdapterTests(unittest.TestCase):
         self.assertEqual("export const value = 'new';\n", (self.repo / "src.js").read_text())
         self.assertEqual({"src.js"}, self.adapter.files_changed)
 
+    def test_patch_applies_a_small_exact_anchor_without_full_file_replacement(self):
+        result = self.adapter.action_patch(
+            {"path": "src.js", "mode": "insert_after", "anchor": "'old'", "content": " as const"}
+        )
+        self.assertEqual({"path": "src.js", "mode": "insert_after", "approved_removal": False}, result)
+        self.assertEqual("export const value = 'old' as const;\n", (self.repo / "src.js").read_text())
+        self.assertEqual({"src.js"}, self.adapter.files_changed)
+
+    def test_patch_refuses_implicit_content_removal(self):
+        with self.assertRaises(ApprovalRequired):
+            self.adapter.action_patch(
+                {"path": "src.js", "mode": "replace", "anchor": "'old'", "content": "x"}
+            )
+
+    def test_packet_runs_its_exact_retest_immediately_after_a_patch(self):
+        packet = TaskPacket(
+            packet_id="patch-retest", task="patch then check", allowed_read_paths=("src.js",),
+            allowed_edit_paths=("src.js",), allowed_commands=("git status --short",),
+            required_successful_commands=("git status --short",),
+            required_retest_after_edit_commands=("git status --short",),
+        )
+        adapter = LocalQwenAdapter(AdapterConfig(repo=self.repo, event_path=self.events, packet=packet))
+        adapter.action_patch({"path": "src.js", "mode": "insert_after", "anchor": "'old'", "content": " as const"})
+        results = adapter.auto_verify_after_mutation()
+        self.assertEqual("git status --short", results[0]["command"])
+        self.assertEqual(0, results[0]["exit_code"])
+        self.assertFalse(adapter._pending_retest_commands)
+
     def test_create_requires_packet_ownership_and_creates_only_new_file(self):
         with self.assertRaises(AdapterError):
             self.adapter.action_create({"path": "new.js", "content": "export {};\n"})
@@ -102,6 +130,19 @@ class LocalQwenAdapterTests(unittest.TestCase):
             self.adapter.action_command({"command": "npm test; whoami"})
         with self.assertRaises(AdapterError):
             self.adapter.action_command({"command": "git reset --hard"})
+
+    def test_packet_can_allow_an_exact_python_unittest_command(self):
+        packet = TaskPacket(
+            packet_id="python-test", task="run one test", allowed_read_paths=("src.js",),
+            allowed_edit_paths=("src.js",),
+            allowed_commands=("python -m unittest tests.test_panel -v",),
+            required_successful_commands=("python -m unittest tests.test_panel -v",),
+        )
+        adapter = LocalQwenAdapter(AdapterConfig(repo=self.repo, event_path=self.events, packet=packet))
+        result = adapter.action_command({"command": "python -m unittest tests.test_panel -v"})
+        self.assertIn("exit_code", result)
+        with self.assertRaises(AdapterError):
+            adapter.action_command({"command": "python -c print(1)"})
 
     def test_rejects_malformed_unknown_and_wrongly_typed_actions(self):
         with self.assertRaises(AdapterError):

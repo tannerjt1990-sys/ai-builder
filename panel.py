@@ -1,0 +1,541 @@
+#!/usr/bin/env python3
+"""Local HTTP API for the AI Builder control panel.
+
+This module deliberately does not import ``builder``. It reads only durable
+foreman artifacts and invokes the tested CLI through bounded argv lists.
+"""
+
+from __future__ import annotations
+
+import argparse
+import datetime as dt
+import hashlib
+import json
+import os
+import re
+import signal
+import mimetypes
+import subprocess
+import sys
+import threading
+import time
+import urllib.parse
+import urllib.request
+import uuid
+from http import HTTPStatus
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from typing import Any
+
+from builder_memory import BuilderMemory, MemoryValidationError
+
+HERE = Path(__file__).resolve().parent
+STATE_DIR = HERE / ".builder_state"
+BUILDER_PATH = HERE / "builder.py"
+PLAN_ID_PATTERN = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
+LEADS = {"auto", "codex", "claude", "grok", "ollama", "qwen"}
+ARTIFACT_ALLOWLIST = frozenset({
+    "FINAL_PLAN.md", "COUNCIL_FAILURE.md", "GROK_GRADE.md", "plan_codex.md",
+    "plan_claude.md", "plan_grok.md", "plan_ollama.md", "events.jsonl",
+    "verification.json", "local_execution.md", "escalation_grok.md",
+    "escalation_codex.md", "escalation_claude.md",
+})
+MESSAGE_RECIPIENTS = frozenset({"foreman", "ollama", "codex", "grok", "claude"})
+MEMORY_WORKERS = frozenset({"ollama", "grok", "codex", "claude"})
+MAX_ARTIFACT_BYTES = 512 * 1024
+# v2 command-center is a static Next.js export. The prior Vite output remains
+# intact under ui/dist as a rollback artifact until the redesign is accepted.
+UI_DIST = HERE / "ui_next_dist"
+_job_lock = threading.Lock()
+_active_job: dict[str, Any] | None = None
+
+
+def repo_identity(repo: Path) -> str:
+    return hashlib.sha256(str(repo.resolve()).encode("utf-8")).hexdigest()
+
+
+def json_error(handler: BaseHTTPRequestHandler, status: int, message: str) -> None:
+    handler.send_json(status, {"error": message})
+
+
+def safe_json(path: Path) -> dict[str, Any] | None:
+    try:
+        value = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return None
+    return value if isinstance(value, dict) else None
+
+
+def run_dir(run_id: str) -> Path | None:
+    if not re.fullmatch(r"[A-Za-z0-9_-]{1,80}", run_id):
+        return None
+    candidate = (STATE_DIR / run_id).resolve()
+    try:
+        candidate.relative_to(STATE_DIR.resolve())
+    except ValueError:
+        return None
+    return candidate if candidate.is_dir() else None
+
+
+def manifest_summary(path: Path) -> dict[str, Any]:
+    manifest = safe_json(path / "PLAN_MANIFEST.json")
+    if not manifest:
+        return {
+            "run_id": path.name, "status": "incomplete", "created_at": None,
+            "task": "Run artifacts without a plan manifest", "selected_lead": None,
+            "final_plan_valid": False, "has_grade": (path / "GROK_GRADE.md").exists(),
+            "has_events": (path / "events.jsonl").exists(), "incomplete": True,
+        }
+    return {
+        "run_id": path.name,
+        "status": manifest.get("status", "incomplete"),
+        "created_at": manifest.get("created_at"),
+        "task": manifest.get("task", ""),
+        "selected_lead": manifest.get("selected_lead"),
+        "final_plan_valid": bool(manifest.get("final_plan_valid")),
+        "has_grade": (path / "GROK_GRADE.md").exists(),
+        "has_events": (path / "events.jsonl").exists(),
+        "incomplete": False,
+    }
+
+
+def list_runs() -> list[dict[str, Any]]:
+    STATE_DIR.mkdir(exist_ok=True)
+    # The state directory also contains internal ledgers (for example memory,
+    # watchdog, and handoff folders).  A conversation is a governed run only
+    # after its manifest has been created; exposing anything else creates a
+    # blank, misleading thread in the command center.
+    runs = [
+        manifest_summary(path)
+        for path in STATE_DIR.iterdir()
+        if path.is_dir() and (path / "PLAN_MANIFEST.json").exists()
+    ]
+    return sorted(runs, key=lambda item: item.get("created_at") or item["run_id"], reverse=True)
+
+
+def read_events(path: Path, after: int) -> tuple[list[dict[str, Any]], int]:
+    events_path = path / "events.jsonl"
+    if not events_path.exists():
+        return [], 0
+    events: list[dict[str, Any]] = []
+    try:
+        lines = events_path.read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError:
+        return [], 0
+    for line in lines[max(after, 0):]:
+        try:
+            value = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if isinstance(value, dict):
+            events.append(value)
+    return events, len(lines)
+
+
+def panel_python() -> str:
+    venv = HERE / ".venv" / "Scripts" / "python.exe"
+    return str(venv if venv.exists() else Path(sys.executable))
+
+
+def public_settings() -> dict[str, Any]:
+    config = safe_json(HERE / "config.json") or {}
+    policy = config.get("policy", {}) if isinstance(config.get("policy"), dict) else {}
+    workers = config.get("workers", {}) if isinstance(config.get("workers"), dict) else {}
+    availability: dict[str, str] = {}
+    for name, spec in workers.items():
+        if not isinstance(spec, dict) or not spec.get("enabled", True):
+            availability[name] = "disabled"
+        elif name == "ollama":
+            try:
+                with urllib.request.urlopen(str(spec.get("base_url", "http://127.0.0.1:11434")).rstrip("/") + "/api/tags", timeout=1):
+                    availability[name] = "available"
+            except OSError:
+                availability[name] = "unreachable"
+        else:
+            command = spec.get("command", [""])
+            executable = Path(command[0]) if isinstance(command, list) and command else Path("")
+            availability[name] = "configured" if executable.is_file() else "unavailable"
+    return {"cloud_lock": bool(policy.get("cloud_lock", True)), "cloud_spend_mode": policy.get("cloud_spend_mode", "conserve"), "providers": availability}
+
+
+def memory_profile(worker: str) -> dict[str, Any]:
+    """Return only evidence-derived local outcome counts for one known worker."""
+    if worker not in MEMORY_WORKERS:
+        raise ValueError("memory worker is invalid")
+    try:
+        return BuilderMemory(STATE_DIR / "memory").worker_profile(worker)
+    except MemoryValidationError as exc:
+        raise RuntimeError("memory profile is unavailable") from exc
+
+
+def set_cloud_lock(value: bool) -> dict[str, Any]:
+    path = HERE / "config.json"
+    config = safe_json(path)
+    if not config:
+        raise RuntimeError("settings are unavailable")
+    policy = config.setdefault("policy", {})
+    if not isinstance(policy, dict):
+        raise RuntimeError("settings are invalid")
+    policy["cloud_lock"] = value
+    path.write_text(json.dumps(config, indent=2) + "\n", encoding="utf-8")
+    return public_settings()
+
+
+def validate_repo(raw: Any) -> Path:
+    if not isinstance(raw, str) or not raw.strip():
+        raise ValueError("repo must be an existing directory")
+    path = Path(raw).expanduser().resolve()
+    if not path.is_dir():
+        raise ValueError("repo must be an existing directory")
+    return path
+
+
+def plan_for(repo: Path, plan_id: str) -> tuple[Path, dict[str, Any]]:
+    if not PLAN_ID_PATTERN.fullmatch(plan_id):
+        raise ValueError("plan_id must be UUID-shaped")
+    expected = repo_identity(repo)
+    candidates: list[tuple[Path, dict[str, Any]]] = []
+    for path in STATE_DIR.glob("*/PLAN_MANIFEST.json"):
+        manifest = safe_json(path)
+        if not manifest:
+            continue
+        if manifest.get("plan_id") == plan_id and manifest.get("repo_id") == expected:
+            candidates.append((path, manifest))
+    if not candidates:
+        raise FileNotFoundError("no matching plan")
+    path, manifest = max(candidates, key=lambda candidate: candidate[0].parent.name)
+    if manifest.get("status") not in {"planned", "approved"}:
+        raise RuntimeError(f"plan not in buildable state: {manifest.get('status')}")
+    try:
+        created = dt.datetime.fromisoformat(str(manifest["created_at"]))
+    except (KeyError, TypeError, ValueError):
+        raise RuntimeError("plan has invalid creation time") from None
+    if dt.datetime.now(created.tzinfo) - created > dt.timedelta(days=7):
+        raise TimeoutError("plan expired")
+    return path.parent, manifest
+
+
+def start_job(command: list[str], kind: str, repo: Path, plan_id: str | None = None) -> dict[str, Any]:
+    global _active_job
+    with _job_lock:
+        if _active_job and _active_job["process"].poll() is None:
+            raise RuntimeError(_active_job["job_id"])
+        STATE_DIR.mkdir(exist_ok=True)
+        # Generate once: panel job_id is the durable builder run id (panel-contract-v1.2).
+        job_id = f"panel-{dt.datetime.now().strftime('%Y%m%d_%H%M%S')}-{kind}"
+        log_dir = STATE_DIR / job_id
+        log_dir.mkdir(exist_ok=False)
+        log_path = log_dir / "panel_job.log"
+        log_handle = log_path.open("w", encoding="utf-8", newline="\n")
+        # Bound argv only — no shell — and thread the same ID as --run-id.
+        argv = list(command) + ["--run-id", job_id]
+        flags = subprocess.CREATE_NEW_PROCESS_GROUP if os.name == "nt" else 0
+        process = subprocess.Popen(
+            argv, cwd=HERE, stdout=log_handle, stderr=subprocess.STDOUT,
+            text=True, shell=False, creationflags=flags,
+        )
+        _active_job = {
+            "job_id": job_id, "kind": kind, "repo": str(repo), "plan_id": plan_id,
+            "process": process, "log_path": str(log_path), "started_at": dt.datetime.now().isoformat(timespec="seconds"),
+            "log_handle": log_handle,
+        }
+        return {"job_id": job_id, "status": "started", "plan_id": plan_id}
+
+
+def current_job() -> dict[str, Any] | None:
+    global _active_job
+    with _job_lock:
+        if not _active_job:
+            return None
+        process = _active_job["process"]
+        code = process.poll()
+        response = {key: value for key, value in _active_job.items() if key not in {"process", "log_handle"}}
+        response["status"] = "running" if code is None else ("completed" if code == 0 else "failed")
+        response["exit_code"] = code
+        if code is not None:
+            _active_job["log_handle"].close()
+            _active_job = None
+        return response
+
+
+class PanelConflict(RuntimeError):
+    """A request is valid but cannot be applied to the current durable job."""
+
+
+def queue_message(run_id: str, raw_text: Any, raw_recipient: Any = "foreman") -> dict[str, str]:
+    """Durably queue one user message for the current run without implying delivery."""
+    active = current_job()
+    if not active or active.get("status") != "running" or active.get("job_id") != run_id:
+        raise PanelConflict("run is not active; message was not queued")
+    directory = run_dir(run_id)
+    if not directory:
+        raise PanelConflict("run is not active; message was not queued")
+    if not isinstance(raw_text, str) or not 1 <= len(raw_text.strip()) <= 1000:
+        raise ValueError("text must contain 1 to 1000 characters")
+    recipient = raw_recipient if raw_recipient is not None else "foreman"
+    if not isinstance(recipient, str) or recipient not in MESSAGE_RECIPIENTS:
+        raise ValueError("recipient is invalid")
+    message_id = str(uuid.uuid4())
+    event = {
+        "time": dt.datetime.now().isoformat(timespec="seconds"),
+        "job_id": run_id,
+        "type": "message",
+        "phase": "control",
+        "worker": "user",
+        "status": "queued",
+        "message": raw_text.strip(),
+        "recipient": recipient,
+        "message_id": message_id,
+    }
+    for filename in ("events.jsonl", "control_inbox.jsonl"):
+        with (directory / filename).open("a", encoding="utf-8", newline="\n") as handle:
+            handle.write(json.dumps(event, ensure_ascii=False) + "\n")
+    return {"message_id": message_id, "status": "queued"}
+
+
+def job_capabilities() -> dict[str, Any]:
+    """Backend-derived control availability for the active job.
+
+    Never reports an unsupported control as available. Pause/resume, replan,
+    grade_now, and ask_worker remain false until their backends exist.
+    """
+    active = current_job()
+    running = bool(active and active.get("status") == "running")
+    actions = {
+        "pause": False,
+        "resume": False,
+        "stop": running,
+        "replan": False,
+        "grade_now": False,
+        "ask_worker": running,
+    }
+    reasons = {
+        "pause": "active CLI does not support cooperative pause",
+        "resume": "active CLI does not support cooperative pause",
+        "replan": "replan dispatch is not implemented yet",
+        "grade_now": "no governed grade packet is active",
+    }
+    if not running:
+        reasons["stop"] = "no active job to stop"
+        reasons["ask_worker"] = "no active job to queue a message"
+    return {
+        "job_id": active["job_id"] if running else None,
+        "actions": actions,
+        "reasons": reasons,
+    }
+
+
+class PanelHandler(BaseHTTPRequestHandler):
+    server_version = "AIBuilderPanel/1.0"
+
+    def log_message(self, _format: str, *_args: object) -> None:
+        return
+
+    def send_json(self, status: int, value: Any) -> None:
+        body = json.dumps(value, ensure_ascii=False).encode("utf-8")
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Access-Control-Allow-Origin", "http://127.0.0.1:5173")
+        self.end_headers()
+        self.wfile.write(body)
+
+    def do_OPTIONS(self) -> None:
+        self.send_response(HTTPStatus.NO_CONTENT)
+        self.send_header("Access-Control-Allow-Origin", "http://127.0.0.1:5173")
+        self.send_header("Access-Control-Allow-Methods", "GET, POST, DELETE, OPTIONS")
+        self.send_header("Access-Control-Allow-Headers", "Content-Type")
+        self.end_headers()
+
+    def read_body(self) -> dict[str, Any]:
+        try:
+            size = int(self.headers.get("Content-Length", "0"))
+        except ValueError:
+            raise ValueError("invalid request body") from None
+        if size <= 0 or size > 64 * 1024:
+            raise ValueError("request body must be between 1 and 65536 bytes")
+        try:
+            value = json.loads(self.rfile.read(size).decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError):
+            raise ValueError("request body must be valid JSON") from None
+        if not isinstance(value, dict):
+            raise ValueError("request body must be a JSON object")
+        return value
+
+    def do_GET(self) -> None:
+        parsed = urllib.parse.urlparse(self.path)
+        parts = [part for part in parsed.path.split("/") if part]
+        query = urllib.parse.parse_qs(parsed.query)
+        if parsed.path == "/health":
+            self.send_json(200, {"status": "ok", "state_dir": str(STATE_DIR), "run_count": len(list_runs())})
+            return
+        if parsed.path == "/api/runs":
+            self.send_json(200, list_runs())
+            return
+        if parsed.path == "/api/settings":
+            self.send_json(200, public_settings())
+            return
+        if len(parts) == 4 and parts[:3] == ["api", "memory", "profiles"]:
+            try:
+                self.send_json(200, memory_profile(parts[3]))
+            except ValueError as exc:
+                json_error(self, 400, str(exc))
+            except RuntimeError as exc:
+                json_error(self, 500, str(exc))
+            return
+        if parsed.path == "/api/jobs/current":
+            self.send_json(200, {"job": current_job()})
+            return
+        if parsed.path == "/api/jobs/current/capabilities":
+            self.send_json(200, job_capabilities())
+            return
+        if parsed.path == "/api/jobs/current/log":
+            active = current_job()
+            if not active:
+                return json_error(self, 404, "no job running")
+            try:
+                log = Path(str(active["log_path"])).read_text(encoding="utf-8", errors="replace")[-MAX_ARTIFACT_BYTES:]
+            except OSError:
+                log = ""
+            self.send_json(200, {"log": log})
+            return
+        if len(parts) >= 3 and parts[:2] == ["api", "runs"]:
+            directory = run_dir(parts[2])
+            if not directory:
+                return json_error(self, 404, "run not found")
+            if len(parts) == 3:
+                manifest = safe_json(directory / "PLAN_MANIFEST.json")
+                if not manifest:
+                    return self.send_json(200, manifest_summary(directory))
+                detail = dict(manifest)
+                detail.pop("council_outputs", None)
+                detail.pop("final_plan", None)
+                detail["incomplete"] = False
+                return self.send_json(200, detail)
+            if len(parts) == 4 and parts[3] == "events":
+                try:
+                    after = max(int(query.get("after", ["0"])[0]), 0)
+                except ValueError:
+                    return json_error(self, 400, "after must be a non-negative integer")
+                events, total = read_events(directory, after)
+                return self.send_json(200, {"events": events, "total": total})
+            if len(parts) == 5 and parts[3] == "artifacts":
+                name = urllib.parse.unquote(parts[4])
+                if name not in ARTIFACT_ALLOWLIST or any(char in name for char in "/\\:"):
+                    return json_error(self, 404, "artifact not available")
+                target = (directory / name).resolve()
+                try:
+                    target.relative_to(directory.resolve())
+                except ValueError:
+                    return json_error(self, 404, "artifact not available")
+                if not target.is_file():
+                    return json_error(self, 404, "artifact not found")
+                if target.stat().st_size > MAX_ARTIFACT_BYTES:
+                    return json_error(self, 413, "artifact exceeds 512 KB limit")
+                data = target.read_text(encoding="utf-8", errors="replace").encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "text/plain; charset=utf-8")
+                self.send_header("Content-Length", str(len(data)))
+                self.send_header("Access-Control-Allow-Origin", "http://127.0.0.1:5173")
+                self.end_headers()
+                self.wfile.write(data)
+                return
+        if not parsed.path.startswith("/api/"):
+            requested = "index.html" if parsed.path in {"", "/"} else parsed.path.lstrip("/")
+            target = (UI_DIST / requested).resolve()
+            try:
+                target.relative_to(UI_DIST.resolve())
+            except ValueError:
+                return json_error(self, 404, "route not found")
+            if not target.is_file() and "." not in Path(requested).name:
+                target = UI_DIST / "index.html"
+            if target.is_file():
+                data = target.read_bytes()
+                self.send_response(200)
+                self.send_header("Content-Type", mimetypes.guess_type(str(target))[0] or "application/octet-stream")
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+                return
+        json_error(self, 404, "route not found")
+
+    def do_POST(self) -> None:
+        try:
+            body = self.read_body()
+            parsed = urllib.parse.urlparse(self.path)
+            parts = [part for part in parsed.path.split("/") if part]
+            if len(parts) == 4 and parts[:2] == ["api", "runs"] and parts[3] == "messages":
+                response = queue_message(parts[2], body.get("text"), body.get("recipient", "foreman"))
+                return self.send_json(202, response)
+            if parsed.path == "/api/plan":
+                task, lead = body.get("task"), body.get("lead", "auto")
+                if not isinstance(task, str) or not 1 <= len(task.strip()) <= 500:
+                    return json_error(self, 400, "task must contain 1 to 500 characters")
+                if not isinstance(lead, str) or lead.lower() not in LEADS:
+                    return json_error(self, 400, "lead is invalid")
+                repo = validate_repo(body.get("repo"))
+                response = start_job([panel_python(), str(BUILDER_PATH), "plan", task.strip(), "--repo", str(repo), "--lead", lead.lower()], "plan", repo)
+                return self.send_json(202, response)
+            if parsed.path == "/api/build":
+                repo = validate_repo(body.get("repo"))
+                plan_id = body.get("plan_id")
+                if not isinstance(plan_id, str):
+                    return json_error(self, 400, "plan_id must be UUID-shaped")
+                try:
+                    plan_for(repo, plan_id)
+                except ValueError as exc:
+                    return json_error(self, 400, str(exc))
+                except FileNotFoundError as exc:
+                    return json_error(self, 404, str(exc))
+                except TimeoutError as exc:
+                    return json_error(self, 410, str(exc))
+                except RuntimeError as exc:
+                    return json_error(self, 409, str(exc))
+                response = start_job([panel_python(), str(BUILDER_PATH), "build", "--from-plan", "--plan-id", plan_id, "--repo", str(repo)], "build", repo, plan_id)
+                return self.send_json(202, response)
+            if parsed.path == "/api/control":
+                action = body.get("action")
+                if action not in {"pause", "resume", "replan", "grade_now", "ask_worker"}:
+                    return json_error(self, 400, "unsupported control action")
+                if action in {"pause", "resume"}:
+                    return json_error(self, 409, f"{action} is not supported by the CLI worker process yet")
+                return json_error(self, 409, f"{action} needs an approved job packet and is not available yet")
+            if parsed.path == "/api/settings/cloud-lock":
+                value = body.get("enabled")
+                if not isinstance(value, bool):
+                    return json_error(self, 400, "enabled must be boolean")
+                return self.send_json(200, set_cloud_lock(value))
+        except PanelConflict as exc:
+            return json_error(self, 409, str(exc))
+        except RuntimeError as exc:
+            return json_error(self, 409, "job already running")
+        except ValueError as exc:
+            return json_error(self, 400, str(exc))
+        json_error(self, 404, "route not found")
+
+    def do_DELETE(self) -> None:
+        global _active_job
+        if self.path != "/api/jobs/current":
+            return json_error(self, 404, "route not found")
+        with _job_lock:
+            if not _active_job or _active_job["process"].poll() is not None:
+                return json_error(self, 404, "no job running")
+            job_id = _active_job["job_id"]
+            process = _active_job["process"]
+            if os.name == "nt":
+                process.send_signal(signal.CTRL_BREAK_EVENT)
+            else:
+                process.terminate()
+            return self.send_json(200, {"cancelled": True, "job_id": job_id})
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="Run the local AI Builder panel API.")
+    parser.add_argument("--host", default="127.0.0.1")
+    parser.add_argument("--port", default=8765, type=int)
+    args = parser.parse_args()
+    ThreadingHTTPServer((args.host, args.port), PanelHandler).serve_forever()
+
+
+if __name__ == "__main__":
+    main()

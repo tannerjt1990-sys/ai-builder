@@ -59,8 +59,15 @@
     "local_first": true,
     "foreman": "codex",
     "architect": "claude",
-    "default_council_workers": ["codex", "ollama", "grok"],
-    "build_workers": ["ollama", "grok"],
+    "default_council_workers": [
+      "codex",
+      "ollama",
+      "grok"
+    ],
+    "build_workers": [
+      "ollama",
+      "grok"
+    ],
     "integration_owner": "codex",
     "architecture_auditor": "claude",
     "claude_auto_dispatch": false,

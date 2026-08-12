@@ -41,7 +41,7 @@ DEFAULT_COUNCIL = ("codex", "grok", "ollama")
 LEADS = (*DEFAULT_COUNCIL, "auto")
 SHARED_CONTRACT_VERSION = "1.0.0"
 SHARED_CONTRACT_FILE = "SHARED_CONTRACT_v1.json"
-MASTER_BUILD_CHARTER_FILE = "MASTER_BUILD_CHARTER_v1_1.md"
+MASTER_BUILD_CHARTER_FILE = "MASTER_BUILD_CHARTER_v1_2.md"
 
 LEAD_ALIASES = {
     "qwen": "ollama",
@@ -68,6 +68,60 @@ def write_json(path, data):
 def read_json(path):
     with Path(path).open("r", encoding="utf-8") as f:
         return json.load(f)
+
+RUN_ID_PATTERN = re.compile(r"^[A-Za-z0-9_-]{1,80}$")
+PANEL_JOB_LOG_NAME = "panel_job.log"
+RUN_ID_COMMANDS = frozenset({"plan", "build", "review"})
+
+
+def is_valid_run_id(run_id):
+    """Return True when run_id matches panel-contract-v1.2 durable identity format."""
+    return isinstance(run_id, str) and bool(RUN_ID_PATTERN.fullmatch(run_id))
+
+
+def generate_run_id():
+    return dt.datetime.now().strftime("%Y%m%d_%H%M%S")
+
+
+def prepare_run_directory(run_id):
+    """Create or accept STATE_DIR/<run_id> for a new CLI run.
+
+    Reuse is allowed only when the directory is empty or contains only the
+    panel launch log (panel_job.log). Any other preexisting content is a hard
+    collision and must not be overwritten.
+    """
+    if not is_valid_run_id(run_id):
+        raise ValueError(
+            f"invalid run id {run_id!r}: must match ^[A-Za-z0-9_-]{{1,80}}$"
+        )
+    path = STATE_DIR / run_id
+    if path.exists():
+        if not path.is_dir():
+            raise FileExistsError(
+                f"run id collision: {run_id} exists and is not a directory"
+            )
+        entries = list(path.iterdir())
+        if not entries:
+            return path
+        if (
+            len(entries) == 1
+            and entries[0].name == PANEL_JOB_LOG_NAME
+            and entries[0].is_file()
+        ):
+            return path
+        raise FileExistsError(
+            f"run id collision: {run_id} already has builder or non-panel artifacts"
+        )
+    path.mkdir(parents=True, exist_ok=True)
+    return path
+
+
+def resolve_run_id(requested=None):
+    """Return a usable durable run id, generating one when none is supplied."""
+    run_id = requested if requested is not None else generate_run_id()
+    prepare_run_directory(run_id)
+    return run_id
+
 
 def event_log_path(run_id):
     return STATE_DIR / run_id / "events.jsonl"
@@ -830,8 +884,8 @@ PROJECT ROOT:
     )
     return result
 
-def run_pipeline(task, repo, config, requested_lead="auto", from_plan=False, plan_id=None):
-    run_id = dt.datetime.now().strftime("%Y%m%d_%H%M%S")
+def run_pipeline(task, repo, config, requested_lead="auto", from_plan=False, plan_id=None, run_id=None):
+    run_id = resolve_run_id(run_id)
     print(f"\n=== AI BUILDER FOREMAN :: {run_id} ===")
     if from_plan:
         plan_dir, manifest, final_plan = find_latest_plan(repo, plan_id)
@@ -887,6 +941,11 @@ def main():
     ap.add_argument("--lead", choices=LEADS, default="auto", help="planning lead (default: auto)")
     ap.add_argument("--from-plan", action="store_true", help="build from the latest saved plan for --repo")
     ap.add_argument("--plan-id", help="exact saved plan ID to use with --from-plan")
+    ap.add_argument(
+        "--run-id",
+        default=None,
+        help="durable run identity (panel-contract-v1.2); plan/build/review only",
+    )
     args = ap.parse_args()
     config = load_config()
     repo = Path(args.repo).resolve()
@@ -897,6 +956,11 @@ def main():
         ap.error("Do not provide a new task with --from-plan; it executes the saved plan.")
     if args.plan_id and not args.from_plan and args.command != "finalize-plan":
         ap.error("--plan-id is only valid with --from-plan or finalize-plan.")
+    if args.run_id is not None:
+        if args.command not in RUN_ID_COMMANDS:
+            ap.error("--run-id is only valid with plan, build, or review.")
+        if not is_valid_run_id(args.run_id):
+            ap.error("--run-id must match ^[A-Za-z0-9_-]{1,80}$")
     if not task:
         task = f"{args.command.upper()} the current project according to project rules."
 
@@ -906,7 +970,11 @@ def main():
         run_dir, manifest = finalize_contract_invalid_plan(repo, config, args.plan_id)
         print(f"Recovered plan is ready: {run_dir / 'FINAL_PLAN.md'}")
     elif args.command == "plan":
-        rid = dt.datetime.now().strftime("%Y%m%d_%H%M%S")
+        try:
+            rid = resolve_run_id(args.run_id)
+        except (ValueError, FileExistsError) as exc:
+            print(str(exc), file=sys.stderr)
+            return 2
         plan_text, _, selected_lead = plan(task, repo, config, rid, args.lead)
         if selected_lead is None:
             print(plan_text, file=sys.stderr)
@@ -914,18 +982,27 @@ def main():
         print(f"\n=== FINAL PLAN (lead: {selected_lead}) ===\n")
         print(plan_text)
     elif args.command == "review":
-        rid = dt.datetime.now().strftime("%Y%m%d_%H%M%S")
+        try:
+            rid = resolve_run_id(args.run_id)
+        except (ValueError, FileExistsError) as exc:
+            print(str(exc), file=sys.stderr)
+            return 2
         verification = verify(repo, config, rid)
         print(grok_grade(task, "Review current repository state.", verification, repo, config, rid))
     else:
-        run_pipeline(
-            f"{args.command.upper()}: {task}" if not args.from_plan else task,
-            repo,
-            config,
-            args.lead,
-            args.from_plan,
-            args.plan_id,
-        )
+        try:
+            run_pipeline(
+                f"{args.command.upper()}: {task}" if not args.from_plan else task,
+                repo,
+                config,
+                args.lead,
+                args.from_plan,
+                args.plan_id,
+                args.run_id if args.command == "build" else None,
+            )
+        except (ValueError, FileExistsError) as exc:
+            print(str(exc), file=sys.stderr)
+            return 2
 
 if __name__ == "__main__":
     sys.exit(main() or 0)

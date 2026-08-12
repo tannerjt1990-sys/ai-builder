@@ -1,0 +1,27 @@
+[
+  {
+    "packet_id": "qwen-worker-status-patch-v2",
+    "plan_id": "panel-react-build-v1",
+    "repo_id": "0add2865a96378a4bf4b5cef8a8b5c81018987e18055603915cb8f432eaea9b0",
+    "contract_version": "1.0.0",
+    "charter_version": "1.2.0",
+    "owner": "ollama",
+    "workspace": {"mode": "isolated-ui-package"},
+    "git_checkpoint": {"required_after_verification": true},
+    "task": "Read src/main.tsx and src/workerState.ts in order. Then use only the small patch action, never edit. In src/main.tsx: (1) insert an import of deriveWorkerStatus from ./workerState immediately after the existing ./api import; (2) replace only workerState(events, worker) with deriveWorkerStatus(events, worker). Do not remove the old helper; deletion is not approved. Run npm run build, then finish with factual evidence.",
+    "allowed_read_paths": ["src/main.tsx", "src/workerState.ts"],
+    "allowed_edit_paths": ["src/main.tsx"],
+    "allowed_list_paths": ["."],
+    "allowed_search_paths": ["."],
+    "allowed_commands": ["npm run build", "git diff"],
+    "required_successful_commands": ["npm run build"],
+    "required_read_paths": ["src/main.tsx", "src/workerState.ts"],
+    "required_initial_read_paths": ["src/main.tsx", "src/workerState.ts"],
+    "required_changed_paths": ["src/main.tsx"],
+    "required_retest_after_edit_commands": ["npm run build"],
+    "require_change": true,
+    "forbidden_scope": ["all files except src/main.tsx", "content deletion", "worker names", "event polling", "button behavior", "API calls", "CSS", "network access", "cloud providers"],
+    "acceptance_criteria": ["the shared worker-state helper is imported", "the worker badge call uses deriveWorkerStatus", "the old helper remains untouched", "only src/main.tsx changes", "production build passes"],
+    "escalation_conditions": ["Qwen cannot issue the bounded patch action", "Qwen cannot pass the production build after its owned change"]
+  }
+]
