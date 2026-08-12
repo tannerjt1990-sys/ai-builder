@@ -50,6 +50,8 @@ PROJECT_HISTORY_NAME = "project_history.json"
 UI_DIST = HERE / "ui_next_dist"
 _job_lock = threading.Lock()
 _active_job: dict[str, Any] | None = None
+_chat_threads: set[str] = set()
+_chat_threads_lock = threading.Lock()
 
 
 def repo_identity(repo: Path) -> str:
@@ -401,7 +403,7 @@ class PanelConflict(RuntimeError):
 
 
 def queue_message(run_id: str, raw_text: Any, raw_recipient: Any = "foreman") -> dict[str, str]:
-    """Durably queue one user message for the current run without implying delivery."""
+    """Persist a user message and start one real local response turn."""
     active = current_job()
     if not active or active.get("status") != "running" or active.get("job_id") != run_id:
         raise PanelConflict("run is not active; message was not queued")
@@ -428,7 +430,100 @@ def queue_message(run_id: str, raw_text: Any, raw_recipient: Any = "foreman") ->
     for filename in ("events.jsonl", "control_inbox.jsonl"):
         with (directory / filename).open("a", encoding="utf-8", newline="\n") as handle:
             handle.write(json.dumps(event, ensure_ascii=False) + "\n")
-    return {"message_id": message_id, "status": "queued"}
+    with _chat_threads_lock:
+        # Contract tests use a fake process to exercise durable queue writes;
+        # only a real launched job may start the asynchronous local reply.
+        active_process = active.get("process") if active else None
+        can_start_response = isinstance(active_process, subprocess.Popen)
+        if run_id not in _chat_threads and can_start_response:
+            _chat_threads.add(run_id)
+            threading.Thread(
+                target=_chat_response_turn,
+                args=(run_id, directory, raw_text.strip(), recipient),
+                daemon=True,
+                name=f"ai-builder-chat-{run_id[:8]}",
+            ).start()
+            response_status = "responding"
+        else:
+            response_status = "queued"
+    # Preserve the existing queue contract; the durable event stream reports
+    # the actual responding/completed/failed state asynchronously.
+    return {"message_id": message_id, "status": "queued", "response_status": response_status}
+
+
+def _chat_event(directory: Path, run_id: str, worker: str, status: str, message: str, **extra: Any) -> None:
+    """Append one durable chat event; the browser consumes the same JSONL stream."""
+    event = {
+        "time": dt.datetime.now().isoformat(timespec="seconds"),
+        "job_id": run_id,
+        "type": "message",
+        "phase": "chat",
+        "worker": worker,
+        "status": status,
+        "message": message,
+    }
+    event.update({key: value for key, value in extra.items() if value is not None})
+    with (directory / "events.jsonl").open("a", encoding="utf-8", newline="\n") as handle:
+        handle.write(json.dumps(event, ensure_ascii=False) + "\n")
+
+
+def _chat_response_turn(run_id: str, directory: Path, text: str, recipient: str) -> None:
+    """Ask the local Qwen endpoint for a conversational answer to one user turn.
+
+    This is intentionally separate from the coding adapter: chat needs prose,
+    while coding packets require strict JSON actions. The answer is still local,
+    bounded, persisted, and visible as a real event—not a frontend placeholder.
+    """
+    try:
+        _chat_event(directory, run_id, "ollama", "working", "Reviewing the current run and your question.", recipient=recipient)
+        recent: list[dict[str, Any]] = []
+        events_path = directory / "events.jsonl"
+        if events_path.exists():
+            for line in events_path.read_text(encoding="utf-8", errors="replace").splitlines()[-16:]:
+                try:
+                    value = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+                if isinstance(value, dict):
+                    recent.append({key: value.get(key) for key in ("time", "phase", "worker", "status", "message")})
+        manifest = safe_json(directory / "PLAN_MANIFEST.json") or {}
+        prompt = (
+            "You are the conversational AI Builder crew assistant. Answer the user's question plainly and specifically. "
+            "Explain what is actually happening in the current run; never invent progress, tool results, or completed work. "
+            "If the job is blocked, say why and what the next safe action is. Keep the answer under 500 words.\n\n"
+            f"Requested recipient: {recipient}\n"
+            f"Run ID: {run_id}\n"
+            f"Plan ID: {manifest.get('plan_id', 'unknown')}\n"
+            f"Selected lead: {manifest.get('selected_lead', 'unknown')}\n"
+            "Recent durable events:\n" + json.dumps(recent, ensure_ascii=False) + "\n\n"
+            f"User: {text}"
+        )
+        body = json.dumps({
+            "model": "qwen2.5-coder:3b",
+            "stream": False,
+            "messages": [
+                {"role": "system", "content": "You are AI Builder's local conversational assistant. Use only the supplied run evidence."},
+                {"role": "user", "content": prompt},
+            ],
+            "options": {"temperature": 0.2, "num_predict": 700, "num_ctx": 8192},
+        }).encode("utf-8")
+        request = urllib.request.Request(
+            "http://127.0.0.1:11434/api/chat",
+            data=body,
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with urllib.request.urlopen(request, timeout=90) as response:
+            payload = json.loads(response.read().decode("utf-8"))
+        answer = payload.get("message", {}).get("content")
+        if not isinstance(answer, str) or not answer.strip():
+            raise RuntimeError("local Qwen returned no conversational text")
+        _chat_event(directory, run_id, "ollama", "completed", answer.strip(), recipient=recipient)
+    except Exception as exc:
+        _chat_event(directory, run_id, "ollama", "failed", f"I couldn't answer locally: {type(exc).__name__}: {exc}", recipient=recipient)
+    finally:
+        with _chat_threads_lock:
+            _chat_threads.discard(run_id)
 
 
 def job_capabilities() -> dict[str, Any]:

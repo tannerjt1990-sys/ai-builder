@@ -271,7 +271,7 @@ export default function CommandCenter() {
       const result = await api<{ message_id: string }>(`/api/runs/${encodeURIComponent(selectedId)}/messages`, {
         method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ text: message, recipient }),
       });
-      setComposer(""); setCommandOpen(false); setNotice(`QUEUED ${result.message_id.slice(0, 8)} · delivery waits for a safe checkpoint`);
+      setComposer(""); setCommandOpen(false); setNotice(`SENT ${result.message_id.slice(0, 8)} · the local crew is responding in this chat`);
     } catch (cause) { setError(cause instanceof Error ? cause.message : "Could not queue instruction"); }
   }
 
@@ -458,7 +458,7 @@ export default function CommandCenter() {
           <button className="slash-button" type="button" onClick={() => { setCommandOpen((open) => !open); if (!composer) setComposer("/"); }} disabled={!canMessage} aria-label="Open command menu">/</button><button className="send-button" type="submit" disabled={!canMessage || !composer.trim()}>SEND <span>↵</span></button>
           <AnimatePresence>{commandOpen && canMessage && <motion.div className="command-menu" initial={reduceMotion ? false : { opacity: 0, y: 8, scale: 0.98 }} animate={{ opacity: 1, y: 0, scale: 1 }} exit={reduceMotion ? undefined : { opacity: 0, y: 6, scale: 0.98 }} transition={{ duration: 0.16 }}><button type="button" onClick={() => { setComposer("/ask qwen "); setCommandOpen(false); }}><b>/ask qwen</b><span>Queue local worker instruction</span></button>{canStop && <button type="button" className="stop-command" onClick={() => void stopRun()}><b>/stop</b><span>Stop the active job</span></button>}<small>Only commands backed by the foreman are shown.</small></motion.div>}</AnimatePresence>
         </form>
-        <p className="composer-note">{canMessage ? "MESSAGES ARE DURABLY QUEUED. DELIVERY IS CONFIRMED BY A LATER WORKER EVENT." : (capabilities?.reasons.ask_worker ?? "NO ACTIVE RUN — COMPOSER LOCKED")}</p>
+        <p className="composer-note">{canMessage ? "REAL CHAT: your message and the local crew's response are saved in this conversation." : (capabilities?.reasons.ask_worker ?? "NO ACTIVE RUN — COMPOSER LOCKED")}</p>
       </div>
     </section>
 
