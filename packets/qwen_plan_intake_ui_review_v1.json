@@ -1,0 +1,29 @@
+[
+  {
+    "packet_id": "qwen-plan-intake-ui-review-v1",
+    "plan_id": "b552b498-f28a-4bf7-aec1-5e7081c3bc50",
+    "repo_id": "7348b329e3605ec67df63beba6b3d26d98afc70c2dc04ee28edb4256ea5012b0",
+    "contract_version": "1.0.0",
+    "charter_version": "1.2.0",
+    "owner": "ollama",
+    "workspace": {"mode": "isolated-git-worktree", "path": "G:\\codex\\ai_builder_qwen_plan_intake_ui_review"},
+    "git_checkpoint": {"required_after_verification": true},
+    "task": "Read PLAN_INTAKE_UI_CONTRACT_v1.md and ui_next/app/page.tsx. Then create only packets/qwen_plan_intake_ui_review_v1.md. Write exactly five short markdown checklist bullets, one each for: false-run prevention, form validation/error preservation, mobile drawer access, all five lead API values, and motion/reduced-motion behavior. Each bullet must name one observable acceptance check. Do not modify product code or any other file. Finish by running git diff -- packets/qwen_plan_intake_ui_review_v1.md and reporting factual evidence.",
+    "allowed_read_paths": ["PLAN_INTAKE_UI_CONTRACT_v1.md", "ui_next/app/page.tsx"],
+    "allowed_edit_paths": [],
+    "allowed_create_paths": ["packets/qwen_plan_intake_ui_review_v1.md"],
+    "allowed_list_paths": ["."],
+    "allowed_search_paths": ["."],
+    "allowed_commands": ["git diff -- packets/qwen_plan_intake_ui_review_v1.md"],
+    "required_successful_commands": ["git diff -- packets/qwen_plan_intake_ui_review_v1.md"],
+    "required_read_paths": ["PLAN_INTAKE_UI_CONTRACT_v1.md", "ui_next/app/page.tsx"],
+    "required_initial_read_paths": ["PLAN_INTAKE_UI_CONTRACT_v1.md"],
+    "required_changed_paths": ["packets/qwen_plan_intake_ui_review_v1.md"],
+    "require_change": true,
+    "forbidden_scope": ["product code", "all files except packets/qwen_plan_intake_ui_review_v1.md", "network access", "cloud providers"],
+    "acceptance_criteria": ["exactly five checklist bullets", "each bullet names an observable check", "no product files change"],
+    "escalation_conditions": ["Qwen cannot create the isolated review artifact", "Qwen reports a real adapter or repository blocker"],
+    "allow_report_blocked": true,
+    "memory_tags": ["ui", "qa", "plan-intake"]
+  }
+]
