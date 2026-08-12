@@ -29,6 +29,17 @@ type Event = {
 type ActiveJob = { job_id: string; status: "running" | "completed" | "failed"; kind: string; started_at: string };
 type Capabilities = { job_id: string | null; actions: { stop: boolean; ask_worker: boolean }; reasons: Partial<Record<"stop" | "ask_worker", string>> };
 type Settings = { cloud_lock: boolean; providers: Record<string, string> };
+type Project = { path: string; label: string; last_used_at: string };
+type Lead = "auto" | "codex" | "ollama" | "grok" | "claude";
+
+const TASK_MAX = 2000;
+const LEAD_OPTIONS: { value: Lead; label: string }[] = [
+  { value: "auto", label: "Auto" },
+  { value: "codex", label: "Codex" },
+  { value: "ollama", label: "Qwen" },
+  { value: "grok", label: "Grok" },
+  { value: "claude", label: "Claude" },
+];
 
 const workers: Record<string, string> = {
   foreman: "FOREMAN",
@@ -93,12 +104,26 @@ export default function CommandCenter() {
   const [commandOpen, setCommandOpen] = useState(false);
   const [notice, setNotice] = useState("");
   const [error, setError] = useState("");
+  const [planOpen, setPlanOpen] = useState(false);
+  const [projects, setProjects] = useState<Project[]>([]);
+  const [planRepo, setPlanRepo] = useState("");
+  const [planTask, setPlanTask] = useState("");
+  const [planLead, setPlanLead] = useState<Lead>("auto");
+  const [planSubmitting, setPlanSubmitting] = useState(false);
+  const [planError, setPlanError] = useState("");
   const streamRef = useRef<HTMLDivElement>(null);
+  const planOpenRef = useRef(false);
 
   const selectedRun = useMemo(() => runs.find((run) => run.run_id === selectedId) ?? null, [runs, selectedId]);
   const canMessage = Boolean(selectedId && selectedId === capabilities?.job_id && capabilities.actions.ask_worker);
   const canStop = Boolean(capabilities?.actions.stop);
   const currentGrade = useMemo(() => [...events].reverse().find((event) => event.type === "grade" && event.score !== undefined), [events]);
+  const canPlan = Boolean(planRepo.trim() && planTask.trim() && !planSubmitting);
+  const savedProjectValue = projects.some((project) => project.path === planRepo) ? planRepo : "";
+  const taskLength = planTask.length;
+  const taskValidation = taskLength > TASK_MAX
+    ? `Task must be at most ${TASK_MAX} characters.`
+    : `${taskLength}/${TASK_MAX}`;
 
   const movement = reduceMotion ? { duration: 0 } : { type: "spring" as const, stiffness: 360, damping: 32, mass: 0.7 };
 
@@ -126,7 +151,16 @@ export default function CommandCenter() {
     } catch (cause) { setError(cause instanceof Error ? cause.message : "Could not refresh command center state"); }
   }
 
-  useEffect(() => { void refreshRuns(); void refreshState(); }, []);
+  async function refreshProjects() {
+    try {
+      const data = await api<{ projects: Project[] }>("/api/projects");
+      setProjects(Array.isArray(data.projects) ? data.projects : []);
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : "Could not load saved projects");
+    }
+  }
+
+  useEffect(() => { void refreshRuns(); void refreshState(); void refreshProjects(); }, []);
   useEffect(() => {
     const timer = window.setInterval(() => { void refreshRuns(); void refreshState(); }, job?.status === "running" ? 5000 : 30000);
     return () => window.clearInterval(timer);
@@ -187,11 +221,63 @@ export default function CommandCenter() {
   function chooseRun(runId: string) { setSelectedId(runId); setSidebarOpen(false); }
   function dismiss() { setError(""); setNotice(""); }
 
+  function openPlan() {
+    setDetailsOpen(false);
+    setSidebarOpen(false);
+    planOpenRef.current = true;
+    setPlanOpen(true);
+    setPlanError("");
+    void refreshProjects();
+  }
+
+  function closePlan() {
+    planOpenRef.current = false;
+    setPlanOpen(false);
+    // Keep entered fields so a failed or abandoned attempt can be resumed.
+  }
+
+  async function submitPlan(event: FormEvent) {
+    event.preventDefault();
+    const repo = planRepo.trim();
+    const task = planTask.trim();
+    if (!repo || !task || planSubmitting) return;
+    if (task.length > TASK_MAX) {
+      setPlanError(`Task must be at most ${TASK_MAX} characters.`);
+      return;
+    }
+    setPlanSubmitting(true);
+    setPlanError("");
+    try {
+      const result = await api<{ job_id: string; status: string }>("/api/plan", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ repo, task, lead: planLead }),
+      });
+      planOpenRef.current = false;
+      setPlanOpen(false);
+      setPlanTask("");
+      setPlanError("");
+      setError("");
+      setSelectedId(result.job_id);
+      setNotice(`PLAN QUEUED · ${result.job_id}`);
+      await Promise.all([refreshRuns(), refreshState(), refreshProjects()]);
+    } catch (cause) {
+      const message = cause instanceof Error ? cause.message : "Could not start plan";
+      // Preserve fields always. Surface the server error in the drawer when open,
+      // otherwise in the main notice strip if the user closed during the request.
+      if (planOpenRef.current) setPlanError(message);
+      else setError(message);
+    } finally {
+      setPlanSubmitting(false);
+    }
+  }
+
   return <MotionConfig reducedMotion="user"><main className="shell">
     <AnimatePresence>{sidebarOpen && <motion.button className="scrim" type="button" aria-label="Close conversations" initial={{ opacity: 0 }} animate={{ opacity: 1 }} exit={{ opacity: 0 }} onClick={() => setSidebarOpen(false)} />}</AnimatePresence>
 
     <motion.aside className={`conversation-rail ${sidebarOpen ? "is-open" : ""}`} initial={false} animate={{ x: sidebarOpen ? 0 : 0 }} transition={movement} aria-label="Conversations">
       <div className="rail-top"><div className="wordmark"><span aria-hidden>◼</span><div><b>AI BUILDER</b><small>COMMAND CENTER</small></div></div><button className="icon-button close-rail" onClick={() => setSidebarOpen(false)} aria-label="Close conversations">×</button></div>
+      <button className="new-conversation" type="button" onClick={openPlan}><span>+</span> NEW PLAN</button>
       <div className="rail-label"><span>CONVERSATIONS</span><button type="button" onClick={() => void refreshRuns()} aria-label="Refresh conversations">↻</button></div>
       <nav className="conversation-list">{runs.length ? runs.map((run) => <motion.button type="button" layout="position" transition={movement} className={`conversation ${run.run_id === selectedId ? "selected" : ""}`} key={run.run_id} onClick={() => chooseRun(run.run_id)} whileHover={reduceMotion ? undefined : { x: 2 }}>
         <span className={`run-sigil ${run.status}`}>{run.run_id === selectedId ? "◆" : "◇"}</span><span className="conversation-copy"><b>{run.task || "Untitled command"}</b><small>{run.selected_lead ? `${run.selected_lead} · ` : ""}{conciseTime(run.created_at)}</small></span><em>{run.status.replace(/_/g, " ")}</em>
@@ -200,7 +286,7 @@ export default function CommandCenter() {
     </motion.aside>
 
     <section className="workspace">
-      <header className="command-header"><div className="header-left"><button className="icon-button mobile-menu" onClick={() => setSidebarOpen(true)} aria-label="Open conversations">☰</button><div><p>SESSION / {job?.status === "running" ? "ACTIVE" : "STANDBY"}</p><h1>{selectedRun?.task || "Select a conversation"}</h1></div></div><div className="header-actions"><div className="live-indicator"><span className={job?.status === "running" ? "active" : ""}></span>{job?.status === "running" ? "LIVE" : "IDLE"}</div><button className="details-trigger" type="button" onClick={() => setDetailsOpen(true)} disabled={!selectedId}>RUN INFO <span>→</span></button></div></header>
+      <header className="command-header"><div className="header-left"><button className="icon-button mobile-menu" onClick={() => setSidebarOpen(true)} aria-label="Open conversations">☰</button><div><p>SESSION / {job?.status === "running" ? "ACTIVE" : "STANDBY"}</p><h1>{selectedRun?.task || "Select a conversation"}</h1></div></div><div className="header-actions"><button className="plan-trigger" type="button" onClick={openPlan} aria-label="New plan">NEW PLAN</button><div className="live-indicator"><span className={job?.status === "running" ? "active" : ""}></span>{job?.status === "running" ? "LIVE" : "IDLE"}</div><button className="details-trigger" type="button" onClick={() => setDetailsOpen(true)} disabled={!selectedId}>RUN INFO <span>→</span></button></div></header>
       <AnimatePresence>{(error || notice) && <motion.div className={`notice ${error ? "error" : ""}`} initial={{ opacity: 0, y: -8 }} animate={{ opacity: 1, y: 0 }} exit={{ opacity: 0, y: -8 }}><span>{error || notice}</span><button type="button" onClick={dismiss} aria-label="Dismiss message">×</button></motion.div>}</AnimatePresence>
 
       <div className="crew-strip">{["foreman", "ollama", "codex", "grok", "claude"].map((worker) => {
@@ -223,5 +309,37 @@ export default function CommandCenter() {
     </section>
 
     <AnimatePresence>{detailsOpen && <><motion.button className="detail-scrim" type="button" aria-label="Close run information" initial={{ opacity: 0 }} animate={{ opacity: 1 }} exit={{ opacity: 0 }} onClick={() => setDetailsOpen(false)} /><motion.aside className="detail-drawer" initial={reduceMotion ? false : { x: 360 }} animate={{ x: 0 }} exit={reduceMotion ? undefined : { x: 360 }} transition={movement} aria-label="Run information"><div className="drawer-head"><div><p>RUN INSPECTOR</p><h2>Real run state</h2></div><button className="icon-button" onClick={() => setDetailsOpen(false)} aria-label="Close run information">×</button></div><dl><div><dt>RUN ID</dt><dd>{selectedId ?? "—"}</dd></div><div><dt>STATUS</dt><dd>{String(detail?.status ?? selectedRun?.status ?? "—")}</dd></div><div><dt>LEAD</dt><dd>{String(detail?.selected_lead ?? selectedRun?.selected_lead ?? "—")}</dd></div><div><dt>PLAN ID</dt><dd>{String(detail?.plan_id ?? "—")}</dd></div><div><dt>CLOUD LOCK</dt><dd>{settings?.cloud_lock ? "ON" : "OFF"}</dd></div></dl>{currentGrade && <div className="grade-readout"><span>GROK GRADE</span><b>{currentGrade.score}/100</b><small>{currentGrade.verdict ?? currentGrade.status}</small></div>}<p className="drawer-note">This drawer reads saved run data only. It cannot start, alter, or grade work.</p></motion.aside></>}</AnimatePresence>
+
+    <AnimatePresence>{planOpen && <><motion.button className="plan-scrim" type="button" aria-label="Close plan intake" initial={{ opacity: 0 }} animate={{ opacity: 1 }} exit={{ opacity: 0 }} onClick={closePlan} /><motion.aside className="plan-drawer" initial={reduceMotion ? false : { x: 420 }} animate={{ x: 0 }} exit={reduceMotion ? undefined : { x: 420 }} transition={movement} aria-label="Plan intake" role="dialog" aria-modal="true"><div className="drawer-head"><div><p>PLAN INTAKE</p><h2>New plan</h2></div><button className="icon-button" type="button" onClick={closePlan} aria-label="Close plan intake">×</button></div>
+      <form className="plan-form" onSubmit={(event) => void submitPlan(event)}>
+        <div className="plan-field">
+          <label htmlFor="plan-project-select">Saved project</label>
+          <select id="plan-project-select" value={savedProjectValue} onChange={(event) => setPlanRepo(event.target.value)} disabled={planSubmitting} aria-label="Saved project">
+            <option value="">{projects.length ? "Select a saved project…" : "No saved projects yet"}</option>
+            {projects.map((project) => <option key={project.path} value={project.path}>{project.label || project.path}</option>)}
+          </select>
+        </div>
+        <div className="plan-field">
+          <label htmlFor="plan-repo">Existing project path</label>
+          <input id="plan-repo" type="text" value={planRepo} onChange={(event) => setPlanRepo(event.target.value)} placeholder="C:\path\to\existing\project" disabled={planSubmitting} autoComplete="off" spellCheck={false} aria-label="Existing project path" />
+          <small className="plan-hint">Choosing a saved project fills this path. You can also type an existing local directory.</small>
+        </div>
+        <div className="plan-field">
+          <label htmlFor="plan-task">Task</label>
+          <textarea id="plan-task" value={planTask} onChange={(event) => setPlanTask(event.target.value.slice(0, TASK_MAX))} placeholder="Describe the work to plan…" disabled={planSubmitting} maxLength={TASK_MAX} rows={6} required aria-label="Task" />
+          <small className={`plan-hint ${taskLength > TASK_MAX ? "warn" : ""}`}>{taskValidation}</small>
+        </div>
+        <div className="plan-field">
+          <span className="plan-label" id="plan-lead-label">Lead</span>
+          <div className="lead-choices" role="radiogroup" aria-labelledby="plan-lead-label">
+            {LEAD_OPTIONS.map((option) => <button key={option.value} type="button" role="radio" aria-checked={planLead === option.value} className={planLead === option.value ? "selected" : ""} onClick={() => setPlanLead(option.value)} disabled={planSubmitting}>{option.label}</button>)}
+          </div>
+        </div>
+        {planError && <div className="plan-error" role="alert">{planError}</div>}
+        <div className="plan-actions">
+          <button className="plan-submit" type="submit" disabled={!canPlan || taskLength > TASK_MAX}>{planSubmitting ? "PLANNING…" : "PLAN"}</button>
+        </div>
+      </form>
+    </motion.aside></>}</AnimatePresence>
   </main></MotionConfig>;
 }
