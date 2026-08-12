@@ -3,7 +3,8 @@
 - **Packet ID:** `grok-build-monitor-ui-v1`
 - **Contract:** `BUILD_MONITOR_CONTRACT_v1.md`
 - **Charter:** `MASTER_BUILD_CHARTER_v1_2.md`
-- **Workspace:** assigned after packet is frozen
+- **Workspace:** `G:\codex\ai_builder_grok_build_monitor_ui`
+- **Repository identity:** `423db5729fdfd54fec56cad8e876f45a31ae54e51a76cc250b06fd50184f17a7`
 
 ## Own only
 
