@@ -54,7 +54,7 @@
   },
   "policy": {
     "cloud_spend_mode": "conserve",
-    "cloud_lock": true,
+    "cloud_lock": false,
     "enforce_master_build_charter": true,
     "local_first": true,
     "foreman": "codex",
