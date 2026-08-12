@@ -1,0 +1,29 @@
+[
+  {
+    "packet_id": "qwen-plan-intake-visual-tokens-recovery-v1",
+    "plan_id": "b552b498-f28a-4bf7-aec1-5e7081c3bc50",
+    "repo_id": "d9c5be9fe7a112a29d3ffd831f753561c73791430f338493bef9081517782fcc",
+    "contract_version": "1.0.0",
+    "charter_version": "1.2.0",
+    "owner": "ollama",
+    "workspace": {"mode": "isolated-git-worktree", "path": "G:\\codex\\ai_builder_qwen_plan_intake_visuals_retry"},
+    "git_checkpoint": {"required_after_verification": true},
+    "task": "This is one bounded recovery attempt after a failed malformed patch. Read ui_next/app/styles.css. Then use exactly one EDIT action (not patch) on ui_next/app/styles.css. Its old_text must be exactly `:root{color-scheme:dark;--ink:#f2f2ee;--paper:#090909;--panel:#0f0f0e;--raised:#151513;--line:#2a2a27;--muted:#8d8d86;--faint:#565650;--danger:#ff6a63;--font-mono:\"SFMono-Regular\",Consolas,\"Liberation Mono\",Menlo,monospace;--font-ui:Inter,ui-sans-serif,system-ui,-apple-system,BlinkMacSystemFont,\"Segoe UI\",sans-serif}`. Replace it exactly with `:root{color-scheme:dark;--ink:#f2f2ee;--paper:#181818;--panel:#221F20;--raised:#272324;--line:#4a4445;--muted:#aaa4a6;--faint:#6e686a;--danger:#ff6a63;--font-mono:\"Inter\",\"Segoe UI\",ui-monospace,monospace;--font-ui:Inter,\"Segoe UI\",ui-sans-serif,system-ui,-apple-system,BlinkMacSystemFont,sans-serif}`. Include a factual reason and change_summary. Do not make any second edit. Run only the required git diff command and finish with factual evidence. Do not change any other selector, file, layout, dependency, or content.",
+    "allowed_read_paths": ["ui_next/app/styles.css"],
+    "allowed_edit_paths": ["ui_next/app/styles.css"],
+    "allowed_create_paths": [],
+    "allowed_list_paths": ["."],
+    "allowed_search_paths": ["ui_next/app"],
+    "allowed_commands": ["git diff -- ui_next/app/styles.css"],
+    "required_successful_commands": ["git diff -- ui_next/app/styles.css"],
+    "required_read_paths": ["ui_next/app/styles.css"],
+    "required_initial_read_paths": ["ui_next/app/styles.css"],
+    "required_changed_paths": ["ui_next/app/styles.css"],
+    "require_change": true,
+    "forbidden_scope": ["all files except ui_next/app/styles.css", "patch actions", "layout changes", "dependency changes", "content removal", "network access", "cloud providers"],
+    "acceptance_criteria": ["exact root variables set paper #181818 and panel #221F20", "light text token remains #f2f2ee", "UI font starts Inter then Segoe UI", "metadata font starts Inter then Segoe UI", "only ui_next/app/styles.css changes"],
+    "escalation_conditions": ["Qwen cannot issue the one mandated edit action", "Qwen reports a real adapter or repository blocker"],
+    "allow_report_blocked": true,
+    "memory_tags": ["ui", "tokens", "bounded-recovery"]
+  }
+]
