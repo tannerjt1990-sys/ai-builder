@@ -164,8 +164,11 @@ export default function CommandCenter() {
   }, [events]);
   const latestPulseEvent = useMemo(() => events.length ? events[events.length - 1] : null, [events]);
   const terminalBlock = useMemo(() => {
-    const terminal = [...events].reverse().find((entry) => entry.status === "failed" || entry.status === "blocked");
-    return terminal ?? null;
+    // Only the newest overall event may surface a terminal block (contract: completed/failed/blocked).
+    const newest = events.length ? events[events.length - 1] : null;
+    if (!newest) return null;
+    if (newest.status === "completed" || newest.status === "failed" || newest.status === "blocked") return newest;
+    return null;
   }, [events]);
   const canPlan = Boolean(planRepo.trim() && planTask.trim() && !planSubmitting);
   const canReview = Boolean(selectedRun?.final_plan_valid);
