@@ -4,7 +4,8 @@
 - **Plan ID:** `b552b498-f28a-4bf7-aec1-5e7081c3bc50`
 - **Contract:** `PLAN_APPROVAL_BUILD_CONTRACT_v1.md`
 - **Charter:** `MASTER_BUILD_CHARTER_v1_2.md`
-- **Workspace:** assigned after packet is frozen
+- **Workspace:** `G:\codex\ai_builder_grok_plan_review_ui`
+- **Repository identity:** `ef139b3703a497e88a37852f255811f73bcbba353d9166dd3123e707c7cb7166`
 
 ## Own only
 
