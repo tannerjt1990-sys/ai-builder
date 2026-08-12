@@ -63,6 +63,20 @@ const workers: Record<string, string> = {
   user: "YOU",
 };
 
+/** Workers listed in RUN PULSE — fixed set from the build-monitor contract. */
+const PULSE_WORKERS = ["foreman", "ollama", "codex", "grok", "claude"] as const;
+
+/** True when an event is actual verification / test / grade evidence. */
+function isCheckEvent(event: Event): boolean {
+  const phase = (event.phase ?? "").toLowerCase();
+  const type = (event.type ?? "").toLowerCase();
+  const message = (event.message ?? "").toLowerCase();
+  if (type === "grade") return true;
+  if (phase === "verification" || phase === "grading" || phase.includes("test") || phase.includes("verif") || phase.includes("grade")) return true;
+  if (type.includes("verif") || type.includes("test") || type.includes("grade")) return true;
+  return /\b(verification|verify|verified|test|tests|testing|grade|grading|grader)\b/.test(message);
+}
+
 async function api<T>(path: string, init?: RequestInit): Promise<T> {
   const response = await fetch(path, init);
   const body = await response.json().catch(() => ({ error: "Invalid server response" }));
@@ -114,6 +128,7 @@ export default function CommandCenter() {
   const [composer, setComposer] = useState("");
   const [sidebarOpen, setSidebarOpen] = useState(false);
   const [detailsOpen, setDetailsOpen] = useState(false);
+  const [pulseOpen, setPulseOpen] = useState(false);
   const [commandOpen, setCommandOpen] = useState(false);
   const [notice, setNotice] = useState("");
   const [error, setError] = useState("");
@@ -137,6 +152,21 @@ export default function CommandCenter() {
   const canMessage = Boolean(selectedId && selectedId === capabilities?.job_id && capabilities.actions.ask_worker);
   const canStop = Boolean(capabilities?.actions.stop);
   const currentGrade = useMemo(() => [...events].reverse().find((event) => event.type === "grade" && event.score !== undefined), [events]);
+  /** Newest real event per pulse worker — derived only from selected-run events in client state. */
+  const pulseWorkers = useMemo(() => PULSE_WORKERS.map((worker) => {
+    const latest = [...events].reverse().find((entry) => entry.worker === worker) ?? null;
+    return { worker, latest };
+  }), [events]);
+  /** Recent checks: only events whose phase/type/message indicate verification, test, or grade. */
+  const pulseChecks = useMemo(() => {
+    const matched = events.filter(isCheckEvent);
+    return matched.slice(-12).reverse();
+  }, [events]);
+  const latestPulseEvent = useMemo(() => events.length ? events[events.length - 1] : null, [events]);
+  const terminalBlock = useMemo(() => {
+    const terminal = [...events].reverse().find((entry) => entry.status === "failed" || entry.status === "blocked");
+    return terminal ?? null;
+  }, [events]);
   const canPlan = Boolean(planRepo.trim() && planTask.trim() && !planSubmitting);
   const canReview = Boolean(selectedRun?.final_plan_valid);
   const canApproveBuild = Boolean(reviewPlan?.buildable && !buildSubmitting && !reviewLoading);
@@ -218,6 +248,11 @@ export default function CommandCenter() {
     if (selectedId !== reviewPlan.run_id) closeReview();
   }, [selectedId, reviewPlan]);
 
+  // RUN PULSE requires a selected run; close when selection is cleared.
+  useEffect(() => {
+    if (!selectedId) setPulseOpen(false);
+  }, [selectedId]);
+
   async function sendMessage(event: FormEvent) {
     event.preventDefault();
     const text = composer.trim();
@@ -255,11 +290,32 @@ export default function CommandCenter() {
   function openPlan() {
     if (reviewOpenRef.current) closeReview();
     setDetailsOpen(false);
+    setPulseOpen(false);
     setSidebarOpen(false);
     planOpenRef.current = true;
     setPlanOpen(true);
     setPlanError("");
     void refreshProjects();
+  }
+
+  function openPulse() {
+    if (!selectedId) return;
+    if (reviewOpenRef.current) closeReview();
+    planOpenRef.current = false;
+    setPlanOpen(false);
+    setDetailsOpen(false);
+    setSidebarOpen(false);
+    setPulseOpen(true);
+  }
+
+  function closePulse() {
+    setPulseOpen(false);
+  }
+
+  /** Reuse the existing Run Inspector surface — do not duplicate its fields. */
+  function openInspectorFromPulse() {
+    setPulseOpen(false);
+    setDetailsOpen(true);
   }
 
   function closePlan() {
@@ -282,6 +338,7 @@ export default function CommandCenter() {
     planOpenRef.current = false;
     setPlanOpen(false);
     setDetailsOpen(false);
+    setPulseOpen(false);
     setSidebarOpen(false);
     reviewOpenRef.current = true;
     setReviewOpen(true);
@@ -380,7 +437,7 @@ export default function CommandCenter() {
     </motion.aside>
 
     <section className="workspace">
-      <header className="command-header"><div className="header-left"><button className="icon-button mobile-menu" onClick={() => setSidebarOpen(true)} aria-label="Open conversations">☰</button><div><p>SESSION / {job?.status === "running" ? "ACTIVE" : "STANDBY"}</p><h1>{selectedRun?.task || "Select a conversation"}</h1></div></div><div className="header-actions"><button className="plan-trigger" type="button" onClick={openPlan} aria-label="New plan">NEW PLAN</button>{canReview && <button className="review-trigger" type="button" onClick={() => void openReview()} aria-label="Review plan">REVIEW PLAN</button>}<div className="live-indicator"><span className={job?.status === "running" ? "active" : ""}></span>{job?.status === "running" ? "LIVE" : "IDLE"}</div><button className="details-trigger" type="button" onClick={() => setDetailsOpen(true)} disabled={!selectedId}>RUN INFO <span>→</span></button></div></header>
+      <header className="command-header"><div className="header-left"><button className="icon-button mobile-menu" onClick={() => setSidebarOpen(true)} aria-label="Open conversations">☰</button><div><p>SESSION / {job?.status === "running" ? "ACTIVE" : "STANDBY"}</p><h1>{selectedRun?.task || "Select a conversation"}</h1></div></div><div className="header-actions"><button className="plan-trigger" type="button" onClick={openPlan} aria-label="New plan">NEW PLAN</button>{canReview && <button className="review-trigger" type="button" onClick={() => void openReview()} aria-label="Review plan">REVIEW PLAN</button>}<div className="live-indicator"><span className={job?.status === "running" ? "active" : ""}></span>{job?.status === "running" ? "LIVE" : "IDLE"}</div>{selectedId && <button className="pulse-trigger" type="button" onClick={openPulse} aria-label="Open run pulse" aria-expanded={pulseOpen}>RUN PULSE</button>}<button className="details-trigger" type="button" onClick={() => setDetailsOpen(true)} disabled={!selectedId}>RUN INFO <span>→</span></button></div></header>
       <AnimatePresence>{(error || notice) && <motion.div className={`notice ${error ? "error" : ""}`} initial={{ opacity: 0, y: -8 }} animate={{ opacity: 1, y: 0 }} exit={{ opacity: 0, y: -8 }}><span>{error || notice}</span><button type="button" onClick={dismiss} aria-label="Dismiss message">×</button></motion.div>}</AnimatePresence>
 
       <div className="crew-strip">{["foreman", "ollama", "codex", "grok", "claude"].map((worker) => {
@@ -401,6 +458,90 @@ export default function CommandCenter() {
         <p className="composer-note">{canMessage ? "MESSAGES ARE DURABLY QUEUED. DELIVERY IS CONFIRMED BY A LATER WORKER EVENT." : (capabilities?.reasons.ask_worker ?? "NO ACTIVE RUN — COMPOSER LOCKED")}</p>
       </div>
     </section>
+
+    <AnimatePresence>{pulseOpen && selectedId && <><motion.button className="pulse-scrim" type="button" aria-label="Close run pulse" initial={{ opacity: 0 }} animate={{ opacity: 1 }} exit={{ opacity: 0 }} onClick={closePulse} /><motion.aside className="pulse-drawer" initial={reduceMotion ? false : { x: 400 }} animate={{ x: 0 }} exit={reduceMotion ? undefined : { x: 400 }} transition={movement} aria-label="Run pulse" role="dialog" aria-modal="true">
+      <div className="drawer-head"><div><p>RUN PULSE</p><h2>Live event summary</h2></div><button className="icon-button" type="button" onClick={closePulse} aria-label="Close run pulse">×</button></div>
+      <div className="pulse-body">
+        <section className="pulse-summary" aria-label="Latest event">
+          <span className="pulse-section-label">Latest</span>
+          {latestPulseEvent ? (
+            <div className="pulse-latest">
+              <div className="pulse-latest-meta">
+                <b>{workers[latestPulseEvent.worker] ?? latestPulseEvent.worker.toUpperCase()}</b>
+                <span>{eventTime(latestPulseEvent.time) || conciseTime(latestPulseEvent.time)}</span>
+              </div>
+              <div className="pulse-kv"><span>PHASE</span><em>{latestPulseEvent.phase || "—"}</em></div>
+              <div className="pulse-kv"><span>STATUS</span><em className={latestPulseEvent.status === "failed" || latestPulseEvent.status === "blocked" ? "is-terminal-bad" : latestPulseEvent.status === "completed" ? "is-terminal-ok" : ""}>{latestPulseEvent.status || "—"}</em></div>
+              <p className="pulse-message">{latestPulseEvent.message || "—"}</p>
+            </div>
+          ) : (
+            <p className="pulse-empty-line">NO EVENT</p>
+          )}
+          {terminalBlock && (
+            <div className="pulse-block-reason" role="status">
+              <span>TERMINAL · {terminalBlock.status.toUpperCase()}</span>
+              <p>{terminalBlock.message || "No message recorded."}</p>
+              <small>{workers[terminalBlock.worker] ?? terminalBlock.worker.toUpperCase()} · {eventTime(terminalBlock.time) || conciseTime(terminalBlock.time)}</small>
+            </div>
+          )}
+        </section>
+
+        <section className="pulse-workers" aria-label="Worker pulse">
+          <span className="pulse-section-label">Workers</span>
+          <ul className="pulse-worker-list">
+            {pulseWorkers.map(({ worker, latest }) => (
+              <li className={`pulse-worker ${latest ? "has-event" : "no-event"}`} key={worker}>
+                <div className="pulse-worker-head">
+                  <b>{workers[worker]}</b>
+                  {latest ? (
+                    <em className={latest.status === "failed" || latest.status === "blocked" ? "is-terminal-bad" : latest.status === "completed" ? "is-terminal-ok" : ""}>{latest.status || "—"}</em>
+                  ) : (
+                    <em className="no-event-tag">NO EVENT</em>
+                  )}
+                </div>
+                {latest ? (
+                  <div className="pulse-worker-body">
+                    <div className="pulse-kv"><span>PHASE</span><em>{latest.phase || "—"}</em></div>
+                    <div className="pulse-kv"><span>TIME</span><em>{eventTime(latest.time) || conciseTime(latest.time)}</em></div>
+                    <p className="pulse-message">{latest.message || "—"}</p>
+                  </div>
+                ) : (
+                  <p className="pulse-no-event">NO EVENT</p>
+                )}
+              </li>
+            ))}
+          </ul>
+        </section>
+
+        <section className="pulse-checks" aria-label="Recent checks">
+          <span className="pulse-section-label">Recent checks</span>
+          {pulseChecks.length ? (
+            <ul className="pulse-check-list">
+              {pulseChecks.map((entry, index) => (
+                <li className="pulse-check" key={`${entry.time}-${entry.type}-${entry.phase}-${index}`}>
+                  <div className="pulse-check-meta">
+                    <b>{workers[entry.worker] ?? entry.worker.toUpperCase()}</b>
+                    <span>{eventTime(entry.time) || conciseTime(entry.time)}</span>
+                    <em>{entry.status}</em>
+                  </div>
+                  <div className="pulse-kv"><span>PHASE</span><em>{entry.phase || "—"}</em></div>
+                  <div className="pulse-kv"><span>TYPE</span><em>{entry.type || "—"}</em></div>
+                  {entry.score !== undefined && <div className="pulse-kv"><span>SCORE</span><em>{entry.score}{entry.verdict ? ` · ${entry.verdict}` : ""}</em></div>}
+                  <p className="pulse-message">{entry.message || "—"}</p>
+                </li>
+              ))}
+            </ul>
+          ) : (
+            <p className="pulse-empty-line">No verification event recorded.</p>
+          )}
+        </section>
+
+        <p className="drawer-note">Structured summary of the command-stream events already loaded for this run. Nothing is simulated.</p>
+      </div>
+      <div className="pulse-actions">
+        <button className="pulse-inspector" type="button" onClick={openInspectorFromPulse}>RUN INSPECTOR <span>→</span></button>
+      </div>
+    </motion.aside></>}</AnimatePresence>
 
     <AnimatePresence>{detailsOpen && <><motion.button className="detail-scrim" type="button" aria-label="Close run information" initial={{ opacity: 0 }} animate={{ opacity: 1 }} exit={{ opacity: 0 }} onClick={() => setDetailsOpen(false)} /><motion.aside className="detail-drawer" initial={reduceMotion ? false : { x: 360 }} animate={{ x: 0 }} exit={reduceMotion ? undefined : { x: 360 }} transition={movement} aria-label="Run information"><div className="drawer-head"><div><p>RUN INSPECTOR</p><h2>Real run state</h2></div><button className="icon-button" onClick={() => setDetailsOpen(false)} aria-label="Close run information">×</button></div><dl><div><dt>RUN ID</dt><dd>{selectedId ?? "—"}</dd></div><div><dt>STATUS</dt><dd>{String(detail?.status ?? selectedRun?.status ?? "—")}</dd></div><div><dt>LEAD</dt><dd>{String(detail?.selected_lead ?? selectedRun?.selected_lead ?? "—")}</dd></div><div><dt>PLAN ID</dt><dd>{String(detail?.plan_id ?? "—")}</dd></div><div><dt>CLOUD LOCK</dt><dd>{settings?.cloud_lock ? "ON" : "OFF"}</dd></div></dl>{currentGrade && <div className="grade-readout"><span>GROK GRADE</span><b>{currentGrade.score}/100</b><small>{currentGrade.verdict ?? currentGrade.status}</small></div>}<p className="drawer-note">This drawer reads saved run data only. It cannot start, alter, or grade work.</p></motion.aside></>}</AnimatePresence>
 
