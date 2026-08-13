@@ -73,7 +73,7 @@ Optional fields (`artifact`, `score`, `verdict`, `command`, `exit_code`) are **o
 
 **POST /api/plan**
 ```
-Body: { "task": string[1-500], "repo": string[existing dir], "lead"?: enum }
+Body: { "task": string[1-2000], "repo": string[existing dir], "lead"?: enum }
 202: { "job_id": "...", "status": "started" }
 400: task/lead/repo invalid
 409: { "error": "job already running", "job_id": "<current>" }

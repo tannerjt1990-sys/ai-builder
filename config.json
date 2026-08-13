@@ -57,10 +57,9 @@
     "cloud_lock": false,
     "enforce_master_build_charter": true,
     "local_first": true,
-    "foreman": "codex",
+    "foreman": "grok",
     "architect": "claude",
     "default_council_workers": [
-      "codex",
       "ollama",
       "grok"
     ],
@@ -68,7 +67,7 @@
       "ollama",
       "grok"
     ],
-    "integration_owner": "codex",
+    "integration_owner": "grok",
     "architecture_auditor": "claude",
     "claude_auto_dispatch": false,
     "claude_max_concurrent_advisories": 1,

@@ -105,6 +105,58 @@ class LeadSelectionTests(unittest.TestCase):
         self.assertIn("validated, plan-bound task packets", result)
         worker_call.assert_not_called()
 
+    def test_governed_packets_are_dispatched_to_the_local_queue(self):
+        tempdir = tempfile.TemporaryDirectory()
+        self.addCleanup(tempdir.cleanup)
+        old_state = builder.STATE_DIR
+        builder.STATE_DIR = Path(tempdir.name) / ".builder_state"
+        builder.STATE_DIR.mkdir()
+        self.addCleanup(setattr, builder, "STATE_DIR", old_state)
+        repo = Path(tempdir.name) / "packet-repo"
+        repo.mkdir()
+        run_id = "job-packets"
+        run_dir = builder.STATE_DIR / run_id
+        run_dir.mkdir()
+        packet = {
+            "packet_id": "pkt-1",
+            "plan_id": "123e4567-e89b-12d3-a456-426614174000",
+            "repo_id": builder.repo_identity(repo),
+            "contract_version": "1.0.0",
+            "charter_version": builder.MASTER_BUILD_CHARTER_VERSION,
+            "owner": "ollama",
+            "task": "Add builder_ok",
+            "allowed_files": ["app.py"],
+            "forbidden_scope": ["secrets"],
+            "acceptance_criteria": ["builder_ok returns builder-ok"],
+            "verification": {"required_commands": ["python -m unittest"]},
+            "escalation_conditions": ["tests fail"],
+            "workspace": {"mode": "local-repo"},
+            "git_checkpoint": {"required_after_verification": False},
+        }
+        (run_dir / "TASK_PACKETS.json").write_text(json.dumps([packet]), encoding="utf-8")
+        (run_dir / "PLAN_MANIFEST.json").write_text(
+            json.dumps({
+                "plan_id": packet["plan_id"],
+                "repo_id": packet["repo_id"],
+                "shared_contract_version": "1.0.0",
+            }),
+            encoding="utf-8",
+        )
+        with patch.object(builder, "worker_call") as worker_call, patch.object(
+            builder.VerifiedPacketQueue, "run", return_value={"completed": True, "results": [{"packet_id": "pkt-1"}]}
+        ) as queued:
+            result = builder.local_heavy_execute(
+                "change code",
+                "approved plan",
+                repo,
+                {"policy": {"enforce_master_build_charter": True}, "workers": {"ollama": {"model": "qwen2.5-coder:3b"}}},
+                run_id,
+            )
+        self.assertIn("COMPLETED", result)
+        self.assertIn("governed packet", result)
+        worker_call.assert_not_called()
+        queued.assert_called_once()
+
 
 class SavedPlanTests(unittest.TestCase):
     def setUp(self):

@@ -1,6 +1,7 @@
 import hashlib
 import io
 import json
+import struct
 import tempfile
 import threading
 import unittest
@@ -11,6 +12,24 @@ from unittest import mock
 
 import panel
 from builder_memory import BuilderMemory
+
+
+def _minimal_favicon() -> bytes:
+    """Tiny valid 16x16 ICO used by fixture tests."""
+    width = height = 16
+    xor_size = width * height * 4
+    and_row = ((width + 31) // 32) * 4
+    and_size = and_row * height
+    header = struct.pack("<IIIHHIIIIII", 40, width, height * 2, 1, 32, 0, xor_size + and_size, 0, 0, 0, 0)
+    pixels = bytearray()
+    for y in range(height):
+        for x in range(width):
+            if 4 <= x < 12 and 4 <= y < 12:
+                pixels.extend(b"\xff\xff\xff\xff")
+            else:
+                pixels.extend(b"\x11\x11\x11\xff")
+    image = header + bytes(pixels) + (b"\x00" * and_size)
+    return struct.pack("<HHH", 0, 1, 1) + struct.pack("<BBBBHHII", width, height, 0, 0, 1, 32, len(image), 22) + image
 
 
 class _FakeProcess:
@@ -27,6 +46,8 @@ class PanelContractTests(unittest.TestCase):
         self.addCleanup(self.tempdir.cleanup)
         self.old_state = panel.STATE_DIR
         self.old_job = panel._active_job
+        self.old_ui_dist = panel.UI_DIST
+        self.old_chat_ui = panel.CHAT_UI
         panel.STATE_DIR = Path(self.tempdir.name) / "state"
         panel.STATE_DIR.mkdir()
         panel._active_job = None
@@ -41,6 +62,8 @@ class PanelContractTests(unittest.TestCase):
                 handle.close()
         panel.STATE_DIR = self.old_state
         panel._active_job = self.old_job
+        panel.UI_DIST = self.old_ui_dist
+        panel.CHAT_UI = self.old_chat_ui
 
     def manifest(self, name="run", status="planned"):
         directory = panel.STATE_DIR / name
@@ -484,7 +507,7 @@ class PanelContractTests(unittest.TestCase):
             response = conn.getresponse()
             body = json.loads(response.read().decode("utf-8"))
             self.assertEqual(400, response.status)
-            self.assertEqual({"error": "task must contain 1 to 500 characters"}, body)
+            self.assertEqual({"error": "task must contain 1 to 2000 characters"}, body)
             conn.close()
             self.assertEqual([], panel.list_projects())
             self.assertFalse(panel.project_history_path().exists())
@@ -675,3 +698,198 @@ class PanelContractTests(unittest.TestCase):
             server.shutdown()
             thread.join(timeout=5)
             server.server_close()
+
+    def _install_ui_fixtures(self, with_chat=True, with_favicon=False):
+        ui_dist = Path(self.tempdir.name) / "ui_dist"
+        ui_dist.mkdir(exist_ok=True)
+        (ui_dist / "index.html").write_text(
+            "<html><body><small>COMMAND CENTER</small>"
+            "<aside class=\"conversation-rail\">AI Builder command center</aside></body></html>",
+            encoding="utf-8",
+        )
+        chat_ui = Path(self.tempdir.name) / "ui_chat.html"
+        if with_chat:
+            chat_ui.write_text(
+                "<html><body><h1>What are we building?</h1></body></html>",
+                encoding="utf-8",
+            )
+        elif chat_ui.exists():
+            chat_ui.unlink()
+        if with_favicon:
+            (ui_dist / "favicon.ico").write_bytes(_minimal_favicon())
+        panel.UI_DIST = ui_dist
+        panel.CHAT_UI = chat_ui
+        return ui_dist, chat_ui
+
+    def _serve(self):
+        server = ThreadingHTTPServer(("127.0.0.1", 0), panel.PanelHandler)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        return server, thread, server.server_address
+
+    def _stop(self, server, thread):
+        server.shutdown()
+        thread.join(timeout=5)
+        server.server_close()
+
+    def test_root_serves_command_center_not_chat(self):
+        self._install_ui_fixtures(with_chat=True)
+        server, thread, (host, port) = self._serve()
+        try:
+            conn = HTTPConnection(host, port, timeout=5)
+            conn.request("GET", "/")
+            response = conn.getresponse()
+            body = response.read().decode("utf-8")
+            self.assertEqual(200, response.status)
+            self.assertIn("COMMAND CENTER", body)
+            self.assertIn("conversation-rail", body)
+            self.assertNotIn("What are we building?", body)
+            conn.close()
+        finally:
+            self._stop(server, thread)
+
+    def test_chat_route_serves_chat_html_when_present(self):
+        self._install_ui_fixtures(with_chat=True)
+        server, thread, (host, port) = self._serve()
+        try:
+            for path in ("/chat", "/chat/"):
+                conn = HTTPConnection(host, port, timeout=5)
+                conn.request("GET", path)
+                response = conn.getresponse()
+                body = response.read().decode("utf-8")
+                self.assertEqual(200, response.status, msg=path)
+                self.assertIn("What are we building?", body)
+                self.assertNotIn("COMMAND CENTER", body)
+                conn.close()
+        finally:
+            self._stop(server, thread)
+
+    def test_chat_route_is_404_when_chat_html_missing(self):
+        self._install_ui_fixtures(with_chat=False)
+        server, thread, (host, port) = self._serve()
+        try:
+            conn = HTTPConnection(host, port, timeout=5)
+            conn.request("GET", "/chat")
+            response = conn.getresponse()
+            body = json.loads(response.read().decode("utf-8"))
+            self.assertEqual(404, response.status)
+            self.assertEqual({"error": "route not found"}, body)
+            conn.close()
+        finally:
+            self._stop(server, thread)
+
+    def test_root_still_serves_command_center_after_restart_with_chat_present(self):
+        self._install_ui_fixtures(with_chat=True)
+        server, thread, (host, port) = self._serve()
+        try:
+            conn = HTTPConnection(host, port, timeout=5)
+            conn.request("GET", "/")
+            response = conn.getresponse()
+            body = response.read().decode("utf-8")
+            self.assertEqual(200, response.status)
+            self.assertIn("COMMAND CENTER", body)
+            self.assertNotIn("What are we building?", body)
+            conn.close()
+        finally:
+            self._stop(server, thread)
+
+        # Simulated restart: new ThreadingHTTPServer / PanelHandler with the same files.
+        server, thread, (host, port) = self._serve()
+        try:
+            conn = HTTPConnection(host, port, timeout=5)
+            conn.request("GET", "/")
+            response = conn.getresponse()
+            body = response.read().decode("utf-8")
+            self.assertEqual(200, response.status)
+            self.assertIn("COMMAND CENTER", body)
+            self.assertIn("conversation-rail", body)
+            self.assertNotIn("What are we building?", body)
+            conn.close()
+
+            conn = HTTPConnection(host, port, timeout=5)
+            conn.request("GET", "/chat")
+            response = conn.getresponse()
+            chat = response.read().decode("utf-8")
+            self.assertEqual(200, response.status)
+            self.assertIn("What are we building?", chat)
+            conn.close()
+        finally:
+            self._stop(server, thread)
+
+    def test_favicon_is_served_from_ui_dist(self):
+        self._install_ui_fixtures(with_favicon=True)
+        server, thread, (host, port) = self._serve()
+        try:
+            conn = HTTPConnection(host, port, timeout=5)
+            conn.request("GET", "/favicon.ico")
+            response = conn.getresponse()
+            data = response.read()
+            self.assertEqual(200, response.status)
+            self.assertGreater(len(data), 0)
+            self.assertEqual(b"\x00\x00\x01\x00", data[:4])
+            conn.close()
+        finally:
+            self._stop(server, thread)
+
+    def test_plan_task_length_limit_is_2000(self):
+        started = {"job_id": "panel-length-plan", "status": "started"}
+        server, thread, (host, port) = self._serve()
+        try:
+            conn = HTTPConnection(host, port, timeout=5)
+            conn.request(
+                "POST",
+                "/api/plan",
+                body=json.dumps({"repo": str(self.repo), "task": "", "lead": "auto"}),
+                headers={"Content-Type": "application/json"},
+            )
+            response = conn.getresponse()
+            body = json.loads(response.read().decode("utf-8"))
+            self.assertEqual(400, response.status)
+            self.assertEqual({"error": "task must contain 1 to 2000 characters"}, body)
+            conn.close()
+
+            conn = HTTPConnection(host, port, timeout=5)
+            conn.request(
+                "POST",
+                "/api/plan",
+                body=json.dumps({"repo": str(self.repo), "task": "x" * 2001, "lead": "auto"}),
+                headers={"Content-Type": "application/json"},
+            )
+            response = conn.getresponse()
+            body = json.loads(response.read().decode("utf-8"))
+            self.assertEqual(400, response.status)
+            self.assertEqual({"error": "task must contain 1 to 2000 characters"}, body)
+            conn.close()
+
+            with mock.patch("panel.start_job", return_value=started) as start_job:
+                conn = HTTPConnection(host, port, timeout=5)
+                conn.request(
+                    "POST",
+                    "/api/plan",
+                    body=json.dumps({"repo": str(self.repo), "task": "x" * 501, "lead": "auto"}),
+                    headers={"Content-Type": "application/json"},
+                )
+                response = conn.getresponse()
+                body = json.loads(response.read().decode("utf-8"))
+                self.assertEqual(202, response.status)
+                self.assertEqual(started, body)
+                conn.close()
+
+                conn = HTTPConnection(host, port, timeout=5)
+                conn.request(
+                    "POST",
+                    "/api/plan",
+                    body=json.dumps({"repo": str(self.repo), "task": "y" * 2000, "lead": "auto"}),
+                    headers={"Content-Type": "application/json"},
+                )
+                response = conn.getresponse()
+                body = json.loads(response.read().decode("utf-8"))
+                self.assertEqual(202, response.status)
+                self.assertEqual(started, body)
+                conn.close()
+
+            self.assertEqual(2, start_job.call_count)
+            self.assertEqual(501, len(start_job.call_args_list[0].args[0][3]))
+            self.assertEqual(2000, len(start_job.call_args_list[1].args[0][3]))
+        finally:
+            self._stop(server, thread)

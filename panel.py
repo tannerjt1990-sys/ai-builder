@@ -674,7 +674,9 @@ class PanelHandler(BaseHTTPRequestHandler):
         parsed = urllib.parse.urlparse(self.path)
         parts = [part for part in parsed.path.split("/") if part]
         query = urllib.parse.parse_qs(parsed.query)
-        if parsed.path in {"", "/"} and CHAT_UI.is_file():
+        if parsed.path in {"/chat", "/chat/"}:
+            if not CHAT_UI.is_file():
+                return json_error(self, 404, "route not found")
             data = CHAT_UI.read_bytes()
             self.send_response(200)
             self.send_header("Content-Type", "text/html; charset=utf-8")
@@ -814,8 +816,8 @@ class PanelHandler(BaseHTTPRequestHandler):
                 return self.send_json(202, {"message_id": message_id, "status": "sent"})
             if parsed.path == "/api/plan":
                 task, lead = body.get("task"), body.get("lead", "auto")
-                if not isinstance(task, str) or not 1 <= len(task.strip()) <= 500:
-                    return json_error(self, 400, "task must contain 1 to 500 characters")
+                if not isinstance(task, str) or not 1 <= len(task.strip()) <= 2000:
+                    return json_error(self, 400, "task must contain 1 to 2000 characters")
                 if not isinstance(lead, str) or lead.lower() not in LEADS:
                     return json_error(self, 400, "lead is invalid")
                 repo = validate_repo(body.get("repo"))

@@ -42,7 +42,7 @@ expose a path that is no longer an existing directory.
 Existing endpoint remains authoritative:
 
 ```json
-{"repo":"existing local directory","task":"1-500 chars","lead":"auto|codex|ollama|grok|claude"}
+{"repo":"existing local directory","task":"1-2000 chars","lead":"auto|codex|ollama|grok|claude"}
 ```
 
 On accepted dispatch it returns the durable `job_id` and records the repo in

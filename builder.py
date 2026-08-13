@@ -31,6 +31,8 @@ from collections import Counter
 from pathlib import Path
 
 from governance import MASTER_BUILD_CHARTER_VERSION
+from local_qwen_adapter import TaskPacket
+from verified_packet_queue import VerifiedPacketQueue
 
 HERE = Path(__file__).resolve().parent
 CONFIG = HERE / "config.json"
@@ -765,29 +767,168 @@ def finalize_contract_invalid_plan(repo, config, plan_id):
     emit_event(manifest["run_id"], "planning", "foreman", "completed", "Final plan is ready for approval.")
     return run_dir, manifest
 
+def _json_blobs_from_text(text):
+    """Return JSON arrays/objects found in fenced plan text."""
+    blobs = []
+    if not text:
+        return blobs
+    for match in re.finditer(r"```(?:json)?\s*([\s\S]*?)```", text):
+        raw = match.group(1).strip()
+        try:
+            blobs.append(json.loads(raw))
+        except json.JSONDecodeError:
+            continue
+    return blobs
+
+
+def _as_packet_dicts(value):
+    if isinstance(value, list):
+        return [item for item in value if isinstance(item, dict) and item.get("packet_id")]
+    if isinstance(value, dict) and value.get("packet_id"):
+        return [value]
+    if isinstance(value, dict) and isinstance(value.get("packets"), list):
+        return [item for item in value["packets"] if isinstance(item, dict) and item.get("packet_id")]
+    return []
+
+
+def plan_dict_to_task_packet(value, *, plan_id, repo_id, contract_version):
+    """Turn a plan/governance packet object into a local Qwen TaskPacket, or None."""
+    files = value.get("allowed_files") or value.get("allowed_edit_paths") or []
+    if isinstance(files, str):
+        files = [files]
+    files = [path for path in files if isinstance(path, str) and path.strip()]
+    verification = value.get("verification") if isinstance(value.get("verification"), dict) else {}
+    commands = (
+        verification.get("required_commands")
+        or value.get("allowed_commands")
+        or value.get("required_successful_commands")
+        or []
+    )
+    if isinstance(commands, str):
+        commands = [commands]
+    commands = [cmd for cmd in commands if isinstance(cmd, str) and cmd.strip()]
+    task = value.get("task") or value.get("goal") or value.get("acceptance_criteria")
+    if isinstance(task, list):
+        task = "; ".join(str(item) for item in task)
+    if not files or not commands or not isinstance(task, str) or not task.strip():
+        return None
+    reads = value.get("allowed_read_paths") or files
+    if isinstance(reads, str):
+        reads = [reads]
+    return TaskPacket(
+        packet_id=str(value["packet_id"]),
+        task=task.strip(),
+        allowed_read_paths=tuple(str(path) for path in reads if str(path).strip()),
+        allowed_edit_paths=tuple(files),
+        allowed_commands=tuple(commands),
+        required_successful_commands=tuple(commands),
+        allowed_create_paths=tuple(value.get("allowed_create_paths", ()) or ()),
+        plan_id=str(value.get("plan_id") or plan_id),
+        repo_id=str(value.get("repo_id") or repo_id),
+        contract_version=str(value.get("contract_version") or contract_version),
+        charter_version=str(value.get("charter_version") or MASTER_BUILD_CHARTER_VERSION),
+        owner=str(value.get("owner") or "ollama"),
+        forbidden_scope=tuple(value.get("forbidden_scope") or ("secrets",)),
+        acceptance_criteria=tuple(value.get("acceptance_criteria") or (task.strip(),)),
+        escalation_conditions=tuple(value.get("escalation_conditions") or ("verification failed",)),
+        workspace=value.get("workspace") if isinstance(value.get("workspace"), dict) else {"mode": "local-repo"},
+        git_checkpoint=value.get("git_checkpoint") if isinstance(value.get("git_checkpoint"), dict) else {"required_after_verification": False},
+        memory_tags=tuple(value.get("memory_tags") or ()),
+    )
+
+
+def load_governed_task_packets(run_id, repo, config):
+    """Load plan-bound packets from run artifacts. Empty means the charter block stays."""
+    run_dir = STATE_DIR / run_id
+    manifest = {}
+    manifest_path = run_dir / "PLAN_MANIFEST.json"
+    if manifest_path.exists():
+        try:
+            manifest = read_json(manifest_path)
+        except (OSError, json.JSONDecodeError):
+            manifest = {}
+    plan_id = str(manifest.get("plan_id") or "")
+    repo_id = str(manifest.get("repo_id") or repo_identity(repo))
+    contract_version = str(manifest.get("shared_contract_version") or SHARED_CONTRACT_VERSION)
+    sources = []
+    packets_path = run_dir / "TASK_PACKETS.json"
+    if packets_path.exists():
+        try:
+            sources.append(json.loads(packets_path.read_text(encoding="utf-8")))
+        except (OSError, json.JSONDecodeError):
+            pass
+    if manifest.get("task_packets") is not None:
+        sources.append(manifest.get("task_packets"))
+    plan_path = run_dir / "FINAL_PLAN.md"
+    if plan_path.exists():
+        sources.extend(_json_blobs_from_text(plan_path.read_text(encoding="utf-8", errors="replace")))
+    packets = []
+    seen = set()
+    for source in sources:
+        for raw in _as_packet_dicts(source):
+            packet = plan_dict_to_task_packet(
+                raw, plan_id=plan_id, repo_id=repo_id, contract_version=contract_version
+            )
+            if packet is None or packet.packet_id in seen:
+                continue
+            seen.add(packet.packet_id)
+            packets.append(packet)
+    return packets, plan_id or (packets[0].plan_id if packets else ""), contract_version
+
+
 def local_heavy_execute(task, plan_text, repo, config, run_id):
-    if config.get("policy", {}).get("enforce_master_build_charter", True):
+    packets, plan_id, contract_version = load_governed_task_packets(run_id, repo, config)
+    if config.get("policy", {}).get("enforce_master_build_charter", True) and not packets:
         reason = (
             "Master Build Charter requires validated, plan-bound task packets before any worker "
             "receives implementation work. Raw plan-text execution is disabled."
         )
         emit_event(run_id, "build", "foreman", "blocked", reason)
         return f"WORKER=foreman\nBLOCKED: {reason}"
-    prompt = read_file(HERE / "prompts" / "LOCAL_WORKHORSE.md")
-    prompt += f"\n\nORIGINAL TASK:\n{task}\n\nAPPROVED PLAN:\n{plan_text}\n\n"
-    emit_event(run_id, "build", "ollama", "started", "Starting local work pass.")
-    result = worker_call("ollama", prompt, repo, config)
-    write_file(STATE_DIR / run_id / "local_execution.md", result)
+    if not packets:
+        prompt = read_file(HERE / "prompts" / "LOCAL_WORKHORSE.md")
+        prompt += f"\n\nORIGINAL TASK:\n{task}\n\nAPPROVED PLAN:\n{plan_text}\n\n"
+        emit_event(run_id, "build", "ollama", "started", "Starting local work pass.")
+        result = worker_call("ollama", prompt, repo, config)
+        write_file(STATE_DIR / run_id / "local_execution.md", result)
+        emit_event(
+            run_id,
+            "build",
+            "ollama",
+            "failed" if needs_escalation(result, []) else "completed",
+            output_excerpt(result),
+            "message",
+            artifact="local_execution.md",
+        )
+        return result
+
+    emit_event(run_id, "build", "ollama", "started", f"Starting governed local packet queue ({len(packets)}).")
+    model = ((config.get("workers") or {}).get("ollama") or {}).get("model", "qwen2.5-coder:3b")
+    queue = VerifiedPacketQueue(
+        Path(repo).resolve(),
+        tuple(packets),
+        model=str(model),
+        plan_id=plan_id,
+        contract_version=contract_version,
+        memory_root=STATE_DIR / "memory",
+        run_id=run_id,
+    )
+    result = queue.run()
+    rendered = json.dumps(result, indent=2, ensure_ascii=True)
+    write_file(STATE_DIR / run_id / "local_execution.md", rendered)
+    completed = bool(result.get("completed"))
     emit_event(
         run_id,
         "build",
         "ollama",
-        "failed" if needs_escalation(result, []) else "completed",
-        output_excerpt(result),
+        "completed" if completed else "failed",
+        "Governed local packets verified." if completed else result.get("reason", "Governed packet queue stopped."),
         "message",
         artifact="local_execution.md",
     )
-    return result
+    if completed:
+        return f"WORKER=ollama\nCOMPLETED: {len(result.get('results', []))} governed packet(s) verified.\n"
+    return f"WORKER=ollama\nBLOCKED: {result.get('reason', 'Governed packet queue stopped.')}\n"
 
 def verify(repo, config, run_id):
     results = []
@@ -843,12 +984,15 @@ VERIFICATION:
     write_file(STATE_DIR / run_id / "escalation_grok.md", grok_out)
     emit_event(run_id, "repair", "grok", "completed", output_excerpt(grok_out), "message", artifact="escalation_grok.md")
     verification2 = verify(repo, config, run_id + "_after_grok")
-    if any(r["exit"] != 0 for r in verification2):
+    uses_codex = (config.get("policy") or {}).get("integration_owner", "codex") == "codex"
+    if any(r["exit"] != 0 for r in verification2) and uses_codex:
         codex_prompt = prompt + "\n\nGROK BUILD RESULT:\n" + grok_out + "\n\nIntegrate and fix remaining failures only."
         emit_event(run_id, "repair", "codex", "started", "Starting Codex integration repair pass.")
         codex_out = worker_call("codex", codex_prompt, repo, config)
         write_file(STATE_DIR / run_id / "escalation_codex.md", codex_out)
         emit_event(run_id, "repair", "codex", "completed", output_excerpt(codex_out), "message", artifact="escalation_codex.md")
+    elif any(r["exit"] != 0 for r in verification2):
+        emit_event(run_id, "repair", "foreman", "blocked", "Codex integration skipped; integration owner is not Codex.")
     return verify(repo, config, run_id + "_after_escalation")
 
 def grok_grade(task, plan_text, verification, repo, config, run_id):

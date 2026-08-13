@@ -29,6 +29,7 @@ type Event = {
 type ActiveJob = { job_id: string; status: "running" | "completed" | "failed"; kind: string; started_at: string };
 type Capabilities = { job_id: string | null; actions: { stop: boolean; ask_worker: boolean }; reasons: Partial<Record<"stop" | "ask_worker", string>> };
 type Settings = { cloud_lock: boolean; providers: Record<string, string> };
+type WorkerProfile = { worker: string; attempts: number; verified_completions: number; blocked: number; local_completion_rate: number | null; escalations: Record<string, number> };
 type Project = { path: string; label: string; last_used_at: string };
 type Lead = "auto" | "codex" | "ollama" | "grok" | "claude";
 /** Read-only plan payload from GET /api/runs/{run_id}/plan only. Never inferred from events or run detail. */
@@ -103,6 +104,12 @@ function inlineText(value: string): ReactNode[] {
   );
 }
 
+const RAIL_FOCUSABLE = 'a[href], button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])';
+
+function railFocusables(root: HTMLElement): HTMLElement[] {
+  return Array.from(root.querySelectorAll<HTMLElement>(RAIL_FOCUSABLE)).filter((el) => el.offsetParent !== null);
+}
+
 function MessageBody({ text }: { text: string }) {
   const normalized = text.replace(/\r/g, "").replace(/\s*#{1,3}\s+/g, "\n");
   const lines = normalized.split("\n").filter((line, index, values) => line.trim() || (index > 0 && values[index - 1].trim()));
@@ -125,6 +132,7 @@ export default function CommandCenter() {
   const [job, setJob] = useState<ActiveJob | null>(null);
   const [capabilities, setCapabilities] = useState<Capabilities | null>(null);
   const [settings, setSettings] = useState<Settings | null>(null);
+  const [qwenProfile, setQwenProfile] = useState<WorkerProfile | null>(null);
   const [composer, setComposer] = useState("");
   const [sidebarOpen, setSidebarOpen] = useState(false);
   const [detailsOpen, setDetailsOpen] = useState(false);
@@ -145,6 +153,9 @@ export default function CommandCenter() {
   const [reviewError, setReviewError] = useState("");
   const [buildSubmitting, setBuildSubmitting] = useState(false);
   const streamRef = useRef<HTMLDivElement>(null);
+  const railRef = useRef<HTMLElement>(null);
+  const menuButtonRef = useRef<HTMLButtonElement>(null);
+  const sidebarWasOpen = useRef(false);
   const planOpenRef = useRef(false);
   const reviewOpenRef = useRef(false);
 
@@ -202,6 +213,11 @@ export default function CommandCenter() {
       ]);
       setJob(nextJob.job); setCapabilities(nextCapabilities); setSettings(nextSettings);
       if (nextJob.job?.status === "running") setSelectedId(nextJob.job.job_id);
+      try {
+        setQwenProfile(await api<WorkerProfile>("/api/memory/profiles/ollama"));
+      } catch {
+        setQwenProfile(null);
+      }
     } catch (cause) { setError(cause instanceof Error ? cause.message : "Could not refresh command center state"); }
   }
 
@@ -255,6 +271,61 @@ export default function CommandCenter() {
   useEffect(() => {
     if (!selectedId) setPulseOpen(false);
   }, [selectedId]);
+
+  useEffect(() => {
+    if (!sidebarOpen) return;
+    const html = document.documentElement;
+    const body = document.body;
+    const prevHtmlOverflow = html.style.overflow;
+    const prevBodyOverflow = body.style.overflow;
+    html.style.overflow = "hidden";
+    body.style.overflow = "hidden";
+    return () => {
+      html.style.overflow = prevHtmlOverflow;
+      body.style.overflow = prevBodyOverflow;
+    };
+  }, [sidebarOpen]);
+
+  useEffect(() => {
+    if (sidebarOpen) {
+      sidebarWasOpen.current = true;
+      return;
+    }
+    if (!sidebarWasOpen.current) return;
+    sidebarWasOpen.current = false;
+    if (!planOpen && !reviewOpen && !pulseOpen && !detailsOpen) menuButtonRef.current?.focus();
+  }, [sidebarOpen, planOpen, reviewOpen, pulseOpen, detailsOpen]);
+
+  useEffect(() => {
+    if (!sidebarOpen) return;
+    const rail = railRef.current;
+    if (!rail) return;
+    const closeButton = rail.querySelector<HTMLElement>(".close-rail");
+    (closeButton ?? railFocusables(rail)[0])?.focus();
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape") {
+        if (planOpen || reviewOpen || pulseOpen || detailsOpen) return;
+        event.preventDefault();
+        setSidebarOpen(false);
+        return;
+      }
+      if (event.key !== "Tab") return;
+      const items = railFocusables(rail);
+      if (!items.length) { event.preventDefault(); return; }
+      const first = items[0];
+      const last = items[items.length - 1];
+      const active = document.activeElement as HTMLElement | null;
+      if (event.shiftKey && (active === first || !rail.contains(active))) {
+        event.preventDefault();
+        last.focus();
+      } else if (!event.shiftKey && (active === last || !rail.contains(active))) {
+        event.preventDefault();
+        first.focus();
+      }
+    };
+    document.addEventListener("keydown", onKeyDown);
+    return () => document.removeEventListener("keydown", onKeyDown);
+  }, [sidebarOpen, planOpen, reviewOpen, pulseOpen, detailsOpen]);
 
   async function sendMessage(event: FormEvent) {
     event.preventDefault();
@@ -429,7 +500,7 @@ export default function CommandCenter() {
   return <MotionConfig reducedMotion="user"><main className="shell">
     <AnimatePresence>{sidebarOpen && <motion.button className="scrim" type="button" aria-label="Close conversations" initial={{ opacity: 0 }} animate={{ opacity: 1 }} exit={{ opacity: 0 }} onClick={() => setSidebarOpen(false)} />}</AnimatePresence>
 
-    <motion.aside className={`conversation-rail ${sidebarOpen ? "is-open" : ""}`} initial={false} animate={{ x: sidebarOpen ? 0 : 0 }} transition={movement} aria-label="Conversations">
+    <motion.aside ref={railRef} className={`conversation-rail ${sidebarOpen ? "is-open" : ""}`} initial={false} role={sidebarOpen ? "dialog" : undefined} aria-modal={sidebarOpen} aria-label="Conversations">
       <div className="rail-top"><div className="wordmark"><span aria-hidden>◼</span><div><b>AI BUILDER</b><small>COMMAND CENTER</small></div></div><button className="icon-button close-rail" onClick={() => setSidebarOpen(false)} aria-label="Close conversations">×</button></div>
       <button className="new-conversation" type="button" onClick={openPlan}><span>+</span> NEW PLAN</button>
       <div className="rail-label"><span>CONVERSATIONS</span><button type="button" onClick={() => void refreshRuns()} aria-label="Refresh conversations">↻</button></div>
@@ -440,7 +511,7 @@ export default function CommandCenter() {
     </motion.aside>
 
     <section className="workspace">
-      <header className="command-header"><div className="header-left"><button className="icon-button mobile-menu" onClick={() => setSidebarOpen(true)} aria-label="Open conversations">☰</button><div><p>SESSION / {job?.status === "running" ? "ACTIVE" : "STANDBY"}</p><h1>{selectedRun?.task || "Select a conversation"}</h1></div></div><div className="header-actions"><button className="plan-trigger" type="button" onClick={openPlan} aria-label="New plan">NEW PLAN</button>{canReview && <button className="review-trigger" type="button" onClick={() => void openReview()} aria-label="Review plan">REVIEW PLAN</button>}<div className="live-indicator"><span className={job?.status === "running" ? "active" : ""}></span>{job?.status === "running" ? "LIVE" : "IDLE"}</div>{selectedId && <button className="pulse-trigger" type="button" onClick={openPulse} aria-label="Open run pulse" aria-expanded={pulseOpen}>RUN PULSE</button>}<button className="details-trigger" type="button" onClick={() => setDetailsOpen(true)} disabled={!selectedId}>RUN INFO <span>→</span></button></div></header>
+      <header className="command-header"><div className="header-left"><button className="icon-button mobile-menu" ref={menuButtonRef} type="button" onClick={() => setSidebarOpen(true)} aria-label="Open conversations">☰</button><div><p>SESSION / {job?.status === "running" ? "ACTIVE" : "STANDBY"}</p><h1>{selectedRun?.task || "Select a conversation"}</h1></div></div><div className="header-actions"><button className="plan-trigger" type="button" onClick={openPlan} aria-label="New plan">NEW PLAN</button>{canReview && <button className="review-trigger" type="button" onClick={() => void openReview()} aria-label="Review plan">REVIEW PLAN</button>}<div className="live-indicator"><span className={job?.status === "running" ? "active" : ""}></span>{job?.status === "running" ? "LIVE" : "IDLE"}</div>{selectedId && <button className="pulse-trigger" type="button" onClick={openPulse} aria-label="Open run pulse" aria-expanded={pulseOpen}>RUN PULSE</button>}<button className="details-trigger" type="button" onClick={() => setDetailsOpen(true)} disabled={!selectedId}>RUN INFO <span>→</span></button></div></header>
       <AnimatePresence>{(error || notice) && <motion.div className={`notice ${error ? "error" : ""}`} initial={{ opacity: 0, y: -8 }} animate={{ opacity: 1, y: 0 }} exit={{ opacity: 0, y: -8 }}><span>{error || notice}</span><button type="button" onClick={dismiss} aria-label="Dismiss message">×</button></motion.div>}</AnimatePresence>
 
       <div className="crew-strip">{["foreman", "ollama", "codex", "grok", "claude"].map((worker) => {
@@ -546,7 +617,7 @@ export default function CommandCenter() {
       </div>
     </motion.aside></>}</AnimatePresence>
 
-    <AnimatePresence>{detailsOpen && <><motion.button className="detail-scrim" type="button" aria-label="Close run information" initial={{ opacity: 0 }} animate={{ opacity: 1 }} exit={{ opacity: 0 }} onClick={() => setDetailsOpen(false)} /><motion.aside className="detail-drawer" initial={reduceMotion ? false : { x: 360 }} animate={{ x: 0 }} exit={reduceMotion ? undefined : { x: 360 }} transition={movement} aria-label="Run information"><div className="drawer-head"><div><p>RUN INSPECTOR</p><h2>Real run state</h2></div><button className="icon-button" onClick={() => setDetailsOpen(false)} aria-label="Close run information">×</button></div><dl><div><dt>RUN ID</dt><dd>{selectedId ?? "—"}</dd></div><div><dt>STATUS</dt><dd>{String(detail?.status ?? selectedRun?.status ?? "—")}</dd></div><div><dt>LEAD</dt><dd>{String(detail?.selected_lead ?? selectedRun?.selected_lead ?? "—")}</dd></div><div><dt>PLAN ID</dt><dd>{String(detail?.plan_id ?? "—")}</dd></div><div><dt>CLOUD LOCK</dt><dd>{settings?.cloud_lock ? "ON" : "OFF"}</dd></div></dl>{currentGrade && <div className="grade-readout"><span>GROK GRADE</span><b>{currentGrade.score}/100</b><small>{currentGrade.verdict ?? currentGrade.status}</small></div>}<p className="drawer-note">This drawer reads saved run data only. It cannot start, alter, or grade work.</p></motion.aside></>}</AnimatePresence>
+    <AnimatePresence>{detailsOpen && <><motion.button className="detail-scrim" type="button" aria-label="Close run information" initial={{ opacity: 0 }} animate={{ opacity: 1 }} exit={{ opacity: 0 }} onClick={() => setDetailsOpen(false)} /><motion.aside className="detail-drawer" initial={reduceMotion ? false : { x: 360 }} animate={{ x: 0 }} exit={reduceMotion ? undefined : { x: 360 }} transition={movement} aria-label="Run information"><div className="drawer-head"><div><p>RUN INSPECTOR</p><h2>Real run state</h2></div><button className="icon-button" onClick={() => setDetailsOpen(false)} aria-label="Close run information">×</button></div><dl><div><dt>RUN ID</dt><dd>{selectedId ?? "—"}</dd></div><div><dt>STATUS</dt><dd>{String(detail?.status ?? selectedRun?.status ?? "—")}</dd></div><div><dt>LEAD</dt><dd>{String(detail?.selected_lead ?? selectedRun?.selected_lead ?? "—")}</dd></div><div><dt>PLAN ID</dt><dd>{String(detail?.plan_id ?? "—")}</dd></div><div><dt>CLOUD LOCK</dt><dd>{settings?.cloud_lock ? "ON" : "OFF"}</dd></div></dl><div className="profile-card"><div><p className="eyebrow">QWEN BUILDER REPORT</p><b>{qwenProfile?.attempts ? `${qwenProfile.verified_completions}/${qwenProfile.attempts} verified` : "No verified outcomes yet"}</b></div>{qwenProfile?.local_completion_rate !== null && qwenProfile?.local_completion_rate !== undefined && <strong>{Math.round(qwenProfile.local_completion_rate * 100)}%</strong>}<small>{qwenProfile?.attempts ? `${qwenProfile.blocked} blocked · ${Object.values(qwenProfile.escalations).reduce((total, count) => total + count, 0)} recorded escalations` : "This updates only after a packet reaches a recorded terminal outcome."}</small></div>{currentGrade && <div className="grade-readout"><span>GROK GRADE</span><b>{currentGrade.score}/100</b><small>{currentGrade.verdict ?? currentGrade.status}</small></div>}<p className="drawer-note">This drawer reads saved run data only. It cannot start, alter, or grade work.</p></motion.aside></>}</AnimatePresence>
 
     <AnimatePresence>{reviewOpen && <><motion.button className="review-scrim" type="button" aria-label="Close plan review" initial={{ opacity: 0 }} animate={{ opacity: 1 }} exit={{ opacity: 0 }} onClick={closeReview} /><motion.aside className="review-drawer" initial={reduceMotion ? false : { x: 420 }} animate={{ x: 0 }} exit={reduceMotion ? undefined : { x: 420 }} transition={movement} aria-label="Plan review" role="dialog" aria-modal="true">
       <div className="drawer-head"><div><p>PLAN REVIEW</p><h2>Saved final plan</h2></div><button className="icon-button" type="button" onClick={closeReview} aria-label="Close plan review">×</button></div>
