@@ -1,0 +1,26 @@
+[
+  {
+    "packet_id": "qwen-focus-visible-repair-v2",
+    "plan_id": "panel-react-build-v1",
+    "repo_id": "0add2865a96378a4bf4b5cef8a8b5c81018987e18055603915cb8f432eaea9b0",
+    "contract_version": "1.0.0",
+    "charter_version": "1.2.0",
+    "owner": "ollama",
+    "workspace": {"mode": "isolated-ui-package"},
+    "git_checkpoint": {"required_after_verification": true},
+    "task": "Read src/styles.css. The prior worker change is incorrect: .focus-visible is a CSS class, but keyboard focus needs the CSS pseudo-class :focus-visible. Use only the patch action to replace the exact small anchor .focus-visible { outline: 2px solid #38bdf8; } with :focus-visible { outline: 2px solid #38bdf8; }. Do not alter any other CSS, do not delete content, and finish with factual evidence.",
+    "allowed_read_paths": ["src/styles.css"],
+    "allowed_edit_paths": ["src/styles.css"],
+    "allowed_list_paths": ["."],
+    "allowed_search_paths": ["."],
+    "allowed_commands": ["git diff"],
+    "required_successful_commands": ["git diff"],
+    "required_read_paths": ["src/styles.css"],
+    "required_initial_read_paths": ["src/styles.css"],
+    "required_changed_paths": ["src/styles.css"],
+    "require_change": true,
+    "forbidden_scope": ["all files except src/styles.css", "content deletion", "layout changes", "network access", "cloud providers"],
+    "acceptance_criteria": ["the selector is exactly :focus-visible", "the cyan outline declaration is retained", "only src/styles.css changes"],
+    "escalation_conditions": ["Qwen cannot issue the one bounded replacement patch"]
+  }
+]

@@ -1,0 +1,27 @@
+[
+  {
+    "packet_id": "qwen-focus-visible-v1",
+    "plan_id": "panel-react-build-v1",
+    "repo_id": "0add2865a96378a4bf4b5cef8a8b5c81018987e18055603915cb8f432eaea9b0",
+    "contract_version": "1.0.0",
+    "charter_version": "1.2.0",
+    "owner": "ollama",
+    "workspace": {"mode": "isolated-ui-package"},
+    "git_checkpoint": {"required_after_verification": true},
+    "task": "Read src/styles.css. Then use only the patch action to insert one global keyboard focus-visible rule immediately after the exact anchor button{cursor:pointer}. The new CSS must visibly outline focused buttons, inputs, textareas, and selects with the existing cyan palette, without changing layout. Do not delete or replace existing CSS. Run npm run build and finish with factual evidence.",
+    "allowed_read_paths": ["src/styles.css"],
+    "allowed_edit_paths": ["src/styles.css"],
+    "allowed_list_paths": ["."],
+    "allowed_search_paths": ["."],
+    "allowed_commands": ["npm run build", "git diff"],
+    "required_successful_commands": ["npm run build"],
+    "required_read_paths": ["src/styles.css"],
+    "required_initial_read_paths": ["src/styles.css"],
+    "required_changed_paths": ["src/styles.css"],
+    "required_retest_after_edit_commands": ["npm run build"],
+    "require_change": true,
+    "forbidden_scope": ["all files except src/styles.css", "content deletion", "layout changes", "network access", "cloud providers"],
+    "acceptance_criteria": ["keyboard focus is visible on interactive form controls", "existing layout remains unchanged", "only src/styles.css changes", "production build passes"],
+    "escalation_conditions": ["Qwen cannot issue the bounded patch action", "Qwen cannot pass the production build after its owned change"]
+  }
+]

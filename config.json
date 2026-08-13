@@ -59,8 +59,14 @@
     "local_first": true,
     "foreman": "grok",
     "architect": "claude",
-    "default_council_workers": ["ollama", "grok"],
-    "build_workers": ["ollama", "grok"],
+    "default_council_workers": [
+      "ollama",
+      "grok"
+    ],
+    "build_workers": [
+      "ollama",
+      "grok"
+    ],
     "integration_owner": "grok",
     "architecture_auditor": "claude",
     "claude_auto_dispatch": false,

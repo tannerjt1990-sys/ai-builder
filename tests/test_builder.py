@@ -105,6 +105,58 @@ class LeadSelectionTests(unittest.TestCase):
         self.assertIn("validated, plan-bound task packets", result)
         worker_call.assert_not_called()
 
+    def test_governed_packets_are_dispatched_to_the_local_queue(self):
+        tempdir = tempfile.TemporaryDirectory()
+        self.addCleanup(tempdir.cleanup)
+        old_state = builder.STATE_DIR
+        builder.STATE_DIR = Path(tempdir.name) / ".builder_state"
+        builder.STATE_DIR.mkdir()
+        self.addCleanup(setattr, builder, "STATE_DIR", old_state)
+        repo = Path(tempdir.name) / "packet-repo"
+        repo.mkdir()
+        run_id = "job-packets"
+        run_dir = builder.STATE_DIR / run_id
+        run_dir.mkdir()
+        packet = {
+            "packet_id": "pkt-1",
+            "plan_id": "123e4567-e89b-12d3-a456-426614174000",
+            "repo_id": builder.repo_identity(repo),
+            "contract_version": "1.0.0",
+            "charter_version": builder.MASTER_BUILD_CHARTER_VERSION,
+            "owner": "ollama",
+            "task": "Add builder_ok",
+            "allowed_files": ["app.py"],
+            "forbidden_scope": ["secrets"],
+            "acceptance_criteria": ["builder_ok returns builder-ok"],
+            "verification": {"required_commands": ["python -m unittest"]},
+            "escalation_conditions": ["tests fail"],
+            "workspace": {"mode": "local-repo"},
+            "git_checkpoint": {"required_after_verification": False},
+        }
+        (run_dir / "TASK_PACKETS.json").write_text(json.dumps([packet]), encoding="utf-8")
+        (run_dir / "PLAN_MANIFEST.json").write_text(
+            json.dumps({
+                "plan_id": packet["plan_id"],
+                "repo_id": packet["repo_id"],
+                "shared_contract_version": "1.0.0",
+            }),
+            encoding="utf-8",
+        )
+        with patch.object(builder, "worker_call") as worker_call, patch.object(
+            builder.VerifiedPacketQueue, "run", return_value={"completed": True, "results": [{"packet_id": "pkt-1"}]}
+        ) as queued:
+            result = builder.local_heavy_execute(
+                "change code",
+                "approved plan",
+                repo,
+                {"policy": {"enforce_master_build_charter": True}, "workers": {"ollama": {"model": "qwen2.5-coder:3b"}}},
+                run_id,
+            )
+        self.assertIn("COMPLETED", result)
+        self.assertIn("governed packet", result)
+        worker_call.assert_not_called()
+        queued.assert_called_once()
+
 
 class SavedPlanTests(unittest.TestCase):
     def setUp(self):
@@ -311,6 +363,94 @@ class SavedPlanTests(unittest.TestCase):
     def test_contract_parser_accepts_the_cli_worker_envelope(self):
         parsed = builder.parse_json_object('WORKER=claude\nEXIT=0\n\n{"ok": true}')
         self.assertEqual({"ok": True}, parsed)
+
+
+class DurableRunIdentityTests(unittest.TestCase):
+    def setUp(self):
+        self.tempdir = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tempdir.cleanup)
+        self.old_state_dir = builder.STATE_DIR
+        builder.STATE_DIR = Path(self.tempdir.name) / ".builder_state"
+        builder.STATE_DIR.mkdir()
+        self.addCleanup(setattr, builder, "STATE_DIR", self.old_state_dir)
+
+    def test_valid_run_ids_match_contract_format(self):
+        self.assertTrue(builder.is_valid_run_id("panel-20260811_120000-plan"))
+        self.assertTrue(builder.is_valid_run_id("20260811_120000"))
+        self.assertTrue(builder.is_valid_run_id("a"))
+        self.assertTrue(builder.is_valid_run_id("A_Z-0_9" + "x" * 73))
+        self.assertEqual(80, len("A_Z-0_9" + "x" * 73))
+
+    def test_invalid_run_ids_are_rejected(self):
+        for value in (
+            "",
+            "has space",
+            "path/../traversal",
+            "id.with.dots",
+            "id@host",
+            "x" * 81,
+            None,
+            123,
+        ):
+            self.assertFalse(builder.is_valid_run_id(value), msg=repr(value))
+
+    def test_prepare_run_directory_creates_missing_dir(self):
+        path = builder.prepare_run_directory("fresh-run-id")
+        self.assertEqual(builder.STATE_DIR / "fresh-run-id", path)
+        self.assertTrue(path.is_dir())
+        self.assertEqual([], list(path.iterdir()))
+
+    def test_prepare_run_directory_allows_empty_or_panel_log_only(self):
+        empty = builder.STATE_DIR / "empty-ok"
+        empty.mkdir()
+        self.assertEqual(empty, builder.prepare_run_directory("empty-ok"))
+
+        panel_only = builder.STATE_DIR / "panel-only-ok"
+        panel_only.mkdir()
+        (panel_only / builder.PANEL_JOB_LOG_NAME).write_text("panel launch\n", encoding="utf-8")
+        self.assertEqual(panel_only, builder.prepare_run_directory("panel-only-ok"))
+        self.assertEqual(
+            "panel launch\n",
+            (panel_only / builder.PANEL_JOB_LOG_NAME).read_text(encoding="utf-8"),
+        )
+
+    def test_prepare_run_directory_rejects_builder_artifact_collision(self):
+        occupied = builder.STATE_DIR / "occupied"
+        occupied.mkdir()
+        (occupied / "events.jsonl").write_text("{}\n", encoding="utf-8")
+        with self.assertRaises(FileExistsError):
+            builder.prepare_run_directory("occupied")
+        self.assertEqual("{}\n", (occupied / "events.jsonl").read_text(encoding="utf-8"))
+
+        mixed = builder.STATE_DIR / "mixed"
+        mixed.mkdir()
+        (mixed / builder.PANEL_JOB_LOG_NAME).write_text("panel\n", encoding="utf-8")
+        (mixed / "FINAL_PLAN.md").write_text("plan\n", encoding="utf-8")
+        with self.assertRaises(FileExistsError):
+            builder.prepare_run_directory("mixed")
+        self.assertTrue((mixed / "FINAL_PLAN.md").exists())
+
+    def test_resolve_run_id_uses_supplied_id_without_generating_another(self):
+        resolved = builder.resolve_run_id("panel-fixed-id-plan")
+        self.assertEqual("panel-fixed-id-plan", resolved)
+        self.assertTrue((builder.STATE_DIR / "panel-fixed-id-plan").is_dir())
+
+    def test_cli_parser_accepts_valid_run_id_and_rejects_invalid(self):
+        with patch("sys.argv", ["builder.py", "plan", "task", "--run-id", "good_id-1"]):
+            with patch.object(builder, "load_config", return_value={}):
+                with patch.object(builder, "plan", return_value=("plan text", None, "ollama")) as plan_mock:
+                    with patch.object(builder, "resolve_run_id", return_value="good_id-1") as resolve_mock:
+                        code = builder.main()
+        self.assertIn(code, (0, None))
+        resolve_mock.assert_called_once_with("good_id-1")
+        plan_mock.assert_called_once()
+        self.assertEqual("good_id-1", plan_mock.call_args.args[3])
+
+        with patch("sys.argv", ["builder.py", "plan", "task", "--run-id", "bad id"]):
+            with patch.object(builder, "load_config", return_value={}):
+                with self.assertRaises(SystemExit) as raised:
+                    builder.main()
+        self.assertNotEqual(0, raised.exception.code)
 
 
 if __name__ == "__main__":

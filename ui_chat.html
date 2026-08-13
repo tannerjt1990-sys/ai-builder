@@ -1,0 +1,30 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>AI Builder</title>
+  <style>
+    :root{color-scheme:dark;--bg:#171717;--panel:#202020;--line:#383838;--text:#f1f1ed;--muted:#a2a2a0;--accent:#fff;--user:#292929;--error:#ff8179}
+    *{box-sizing:border-box}html,body{height:100%;margin:0;background:var(--bg);color:var(--text);font:15px/1.55 Inter,Segoe UI,system-ui,sans-serif}
+    body{display:flex;justify-content:center}.app{width:min(900px,100%);min-height:100%;display:flex;flex-direction:column;padding:0 22px}
+    header{height:72px;display:flex;align-items:center;justify-content:space-between;border-bottom:1px solid var(--line)}
+    .brand{display:flex;align-items:center;gap:11px;font-weight:700;letter-spacing:.1em;font-size:13px}.mark{display:grid;place-items:center;width:27px;height:27px;background:var(--accent);color:#101010;font-size:12px}
+    .role{color:var(--muted);font:11px ui-monospace,SFMono-Regular,Consolas,monospace;letter-spacing:.08em}
+    .chat{flex:1;overflow:auto;padding:34px 0 22px;scroll-behavior:smooth}.welcome{max-width:610px;margin:13vh auto;text-align:center;color:var(--muted)}.welcome h1{margin:0 0 10px;color:var(--text);font-size:clamp(25px,5vw,42px);font-weight:500;letter-spacing:-.04em}.welcome p{margin:0;font-size:15px}.message{max-width:720px;margin:0 auto 26px;animation:rise .22s ease both}.message.user{display:flex;justify-content:flex-end}.bubble{padding:13px 16px;border:1px solid var(--line);white-space:pre-wrap;overflow-wrap:anywhere}.user .bubble{max-width:78%;background:var(--user);border-color:#4a4a4a;border-radius:16px 16px 4px 16px}.assistant .bubble{border:0;padding-left:0}.meta{margin:0 0 7px;color:var(--muted);font:10px ui-monospace,SFMono-Regular,Consolas,monospace;letter-spacing:.09em;text-transform:uppercase}.status{color:var(--muted);font-size:12px;margin:10px auto;max-width:720px}.status.error{color:var(--error)}.composer{position:sticky;bottom:0;padding:12px 0 20px;background:linear-gradient(transparent,var(--bg) 18%)}form{display:flex;align-items:flex-end;gap:10px;padding:11px 12px;border:1px solid #505050;background:#222;border-radius:14px;box-shadow:0 9px 28px #0006}textarea{flex:1;min-height:24px;max-height:160px;padding:2px 0;border:0;outline:0;resize:none;background:transparent;color:var(--text);font:15px/1.45 inherit}textarea::placeholder{color:#888}.icon{width:34px;height:34px;padding:0;border:1px solid #5a5a5a;background:transparent;color:var(--text);font-size:20px;line-height:1;border-radius:50%}.icon:hover{background:#333}button{height:34px;padding:0 14px;border:1px solid var(--accent);background:var(--accent);color:#111;border-radius:8px;font:700 11px ui-monospace,SFMono-Regular,Consolas,monospace;letter-spacing:.08em;cursor:pointer}button:disabled{opacity:.35;cursor:not-allowed}.attachment{margin:7px 3px 0;color:#bdbdb9;font:10px ui-monospace,SFMono-Regular,Consolas,monospace}.hint{margin:8px 3px 0;color:#858583;font:10px ui-monospace,SFMono-Regular,Consolas,monospace;text-align:center}@keyframes rise{from{opacity:0;transform:translateY(7px)}to{opacity:1;transform:none}}@media(max-width:560px){.app{padding:0 14px}.chat{padding-top:22px}.user .bubble{max-width:90%}header{height:62px}}
+  </style>
+</head>
+<body>
+  <main class="app"><header><div class="brand"><span class="mark">◼</span><span>AI BUILDER</span></div><span class="role">CODEX · FOREMAN</span></header>
+    <section id="chat" class="chat" aria-live="polite"><div class="welcome"><h1>What are we building?</h1><p>Talk to Codex normally. I’ll coordinate Qwen, Grok, and the rest underneath.</p></div></section>
+    <div id="status" class="status" hidden></div>
+    <div class="composer"><form id="form"><textarea id="input" rows="1" maxlength="2000" placeholder="Message Codex…" aria-label="Message Codex"></textarea><button id="send" type="submit">SEND</button></form><div class="hint">Your conversation is saved locally. The engine room stays underneath.</div></div>
+  </main>
+  <script>
+    const chat=document.getElementById('chat'),form=document.getElementById('form'),input=document.getElementById('input'),send=document.getElementById('send'),statusEl=document.getElementById('status');let offset=0,busy=false;
+    const esc=s=>String(s).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+    function add(e){const empty=chat.querySelector('.welcome');if(empty)empty.remove();const wrap=document.createElement('article');wrap.className='message '+(e.worker==='user'?'user':'assistant');wrap.innerHTML='<div class="bubble"><div class="meta">'+esc(e.worker==='user'?'YOU':'CODEX')+' · '+esc(e.status||'')+'</div>'+esc(e.message||'').replace(/\n/g,'<br>')+'</div>';chat.appendChild(wrap);chat.scrollTop=chat.scrollHeight}
+    async function poll(){try{const r=await fetch('/api/chat?after='+offset);const d=await r.json();(d.events||[]).forEach(add);offset=d.total||offset}catch(e){}requestAnimationFrame(()=>setTimeout(poll,1200))}poll();
+    form.addEventListener('submit',async e=>{e.preventDefault();const text=input.value.trim();if(!text||busy)return;busy=true;send.disabled=true;statusEl.hidden=true;try{const r=await fetch('/api/chat',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({text})});const d=await r.json();if(!r.ok)throw Error(d.error||'Could not send message');input.value='';}catch(err){statusEl.textContent=err.message;statusEl.className='status error';statusEl.hidden=false}finally{busy=false;send.disabled=false;input.focus()}});
+    input.addEventListener('keydown',e=>{if(e.key==='Enter'&&!e.shiftKey){e.preventDefault();form.requestSubmit()}});input.addEventListener('input',()=>{input.style.height='auto';input.style.height=Math.min(input.scrollHeight,160)+'px'});
+  </script>
+</body></html>

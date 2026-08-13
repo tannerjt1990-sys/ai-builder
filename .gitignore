@@ -1,6 +1,12 @@
 .venv/
 __pycache__/
 .builder_state/
+.grok_state/
+node_modules/
+.next/
+dist/
+ui_next_dist/
+*.tsbuildinfo
 *.pyc
 *.log
 *.jsonl

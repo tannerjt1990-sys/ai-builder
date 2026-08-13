@@ -155,7 +155,7 @@ passed the required read → edit → command → test → repair proof.
 
 ## Verified local work queue
 
-`MASTER_BUILD_CHARTER_v1_1.md` is the governing AI-software-factory framework
+`MASTER_BUILD_CHARTER_v1_2.md` is the governing AI-software-factory framework
 for every provider and project. It requires a product blueprint, dependency-led
 build order, isolated workspaces, evidence gates, Git savepoints, protected-action
 approval, UI quality, the house stack, and the reusable AI Builder Registry.

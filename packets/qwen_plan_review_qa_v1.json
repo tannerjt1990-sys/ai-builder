@@ -1,0 +1,29 @@
+[
+  {
+    "packet_id": "qwen-plan-review-qa-v1",
+    "plan_id": "b552b498-f28a-4bf7-aec1-5e7081c3bc50",
+    "repo_id": "0731b2adeb01a81890bded7a9bd043efd65a7c9b098d0b631c6ed8c35ab81c38",
+    "contract_version": "1.0.0",
+    "charter_version": "1.2.0",
+    "owner": "ollama",
+    "workspace": {"mode": "isolated-git-worktree", "path": "G:\\codex\\ai_builder_qwen_plan_review_qa"},
+    "git_checkpoint": {"required_after_verification": true},
+    "task": "Read PLAN_APPROVAL_BUILD_CONTRACT_v1.md. Then create only packets/qwen_plan_review_qa_v1.md with exactly five markdown checklist bullets. Cover: deliberate approval only, no final plan in general run detail, invalid plan rejection, build request error preservation, and mobile action reachability. Each bullet must state one observable acceptance check. Do not modify product code. Run git diff -- packets/qwen_plan_review_qa_v1.md, then finish with factual evidence.",
+    "allowed_read_paths": ["PLAN_APPROVAL_BUILD_CONTRACT_v1.md"],
+    "allowed_edit_paths": [],
+    "allowed_create_paths": ["packets/qwen_plan_review_qa_v1.md"],
+    "allowed_list_paths": ["."],
+    "allowed_search_paths": ["."],
+    "allowed_commands": ["git diff -- packets/qwen_plan_review_qa_v1.md"],
+    "required_successful_commands": ["git diff -- packets/qwen_plan_review_qa_v1.md"],
+    "required_read_paths": ["PLAN_APPROVAL_BUILD_CONTRACT_v1.md"],
+    "required_initial_read_paths": ["PLAN_APPROVAL_BUILD_CONTRACT_v1.md"],
+    "required_changed_paths": ["packets/qwen_plan_review_qa_v1.md"],
+    "require_change": true,
+    "forbidden_scope": ["product code", "all files except packets/qwen_plan_review_qa_v1.md", "network access", "cloud providers"],
+    "acceptance_criteria": ["exactly five checklist bullets", "each bullet is observable", "no product files change"],
+    "escalation_conditions": ["Qwen cannot create the isolated checklist artifact", "Qwen reports a real adapter or repository blocker"],
+    "allow_report_blocked": true,
+    "memory_tags": ["qa", "approval", "build"]
+  }
+]
