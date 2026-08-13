@@ -48,6 +48,9 @@ PROJECT_HISTORY_NAME = "project_history.json"
 # v2 command-center is a static Next.js export. The prior Vite output remains
 # intact under ui/dist as a rollback artifact until the redesign is accepted.
 UI_DIST = HERE / "ui_next_dist"
+CHAT_UI = HERE / "ui_chat.html"
+CHAT_DIR = STATE_DIR / "foreman_chat"
+CHAT_EVENTS = CHAT_DIR / "events.jsonl"
 _job_lock = threading.Lock()
 _active_job: dict[str, Any] | None = None
 _chat_threads: set[str] = set()
@@ -56,6 +59,78 @@ _chat_threads_lock = threading.Lock()
 
 def repo_identity(repo: Path) -> str:
     return hashlib.sha256(str(repo.resolve()).encode("utf-8")).hexdigest()
+
+
+def read_chat_events(after: int = 0) -> tuple[list[dict[str, Any]], int]:
+    if not CHAT_EVENTS.exists():
+        return [], 0
+    lines = CHAT_EVENTS.read_text(encoding="utf-8", errors="replace").splitlines()
+    events: list[dict[str, Any]] = []
+    for line in lines[after:]:
+        try:
+            value = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if isinstance(value, dict):
+            events.append(value)
+    return events, len(lines)
+
+
+def append_chat_event(worker: str, status: str, message: str, **extra: Any) -> None:
+    CHAT_DIR.mkdir(parents=True, exist_ok=True)
+    event = {
+        "time": dt.datetime.now().isoformat(timespec="seconds"),
+        "job_id": "foreman-chat",
+        "type": "message",
+        "phase": "chat",
+        "worker": worker,
+        "status": status,
+        "message": message,
+    }
+    event.update({key: value for key, value in extra.items() if value is not None})
+    with CHAT_EVENTS.open("a", encoding="utf-8", newline="\n") as handle:
+        handle.write(json.dumps(event, ensure_ascii=False) + "\n")
+
+
+def foreman_chat_turn(text: str, message_id: str) -> None:
+    try:
+        append_chat_event("codex", "working", "Codex is reviewing your request and the current builder state.", message_id=message_id)
+        cfg = safe_json(HERE / "config.json") or {}
+        spec = ((cfg.get("workers") or {}).get("codex") or {})
+        command = spec.get("command")
+        if not isinstance(command, list) or not command:
+            raise RuntimeError("Codex foreman command is not configured")
+        prompt = (
+            "You are the AI Builder foreman. The user is speaking directly to you in a normal chat. "
+            "Answer clearly, explain what is happening, and decide delegation internally. "
+            "Do not ask the user to activate a run, select a run, open a drawer, or use terminal commands. "
+            "If work needs to start, describe the next safe delegated action and preserve the existing build rules. "
+            "Never claim a worker completed work without evidence. Keep the response under 600 words.\n\n"
+            f"User message:\n{text}\n\n"
+            "Recent builder runs:\n" + json.dumps(list_runs()[:8], ensure_ascii=False)
+        )
+        rendered = [str(part) for part in command if part != "{output_file}"]
+        rendered = [part for part in rendered if part not in {"--output-last-message"}]
+        result = subprocess.run(
+            rendered,
+            cwd=str(HERE),
+            input=prompt,
+            capture_output=True,
+            text=True,
+            timeout=int(spec.get("timeout_seconds", 300)),
+            shell=False,
+        )
+        answer = (result.stdout or result.stderr or "").strip()
+        if result.returncode != 0:
+            raise RuntimeError(f"Codex exited {result.returncode}: {answer[-1200:]}")
+        if not answer:
+            raise RuntimeError("Codex returned an empty response")
+        append_chat_event("codex", "completed", answer, message_id=message_id)
+    except Exception as exc:
+        append_chat_event("codex", "failed", f"Codex could not answer this turn: {type(exc).__name__}: {exc}", message_id=message_id)
+    finally:
+        with _chat_threads_lock:
+            _chat_threads.discard("foreman-chat")
 
 
 def project_history_path() -> Path:
@@ -599,6 +674,14 @@ class PanelHandler(BaseHTTPRequestHandler):
         parsed = urllib.parse.urlparse(self.path)
         parts = [part for part in parsed.path.split("/") if part]
         query = urllib.parse.parse_qs(parsed.query)
+        if parsed.path in {"", "/"} and CHAT_UI.is_file():
+            data = CHAT_UI.read_bytes()
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+            return
         if parsed.path == "/health":
             self.send_json(200, {"status": "ok", "state_dir": str(STATE_DIR), "run_count": len(list_runs())})
             return
@@ -610,6 +693,14 @@ class PanelHandler(BaseHTTPRequestHandler):
             return
         if parsed.path == "/api/settings":
             self.send_json(200, public_settings())
+            return
+        if parsed.path == "/api/chat":
+            try:
+                after = max(int(query.get("after", ["0"])[0]), 0)
+            except ValueError:
+                return json_error(self, 400, "after must be a non-negative integer")
+            events, total = read_chat_events(after)
+            self.send_json(200, {"events": events, "total": total})
             return
         if len(parts) == 4 and parts[:3] == ["api", "memory", "profiles"]:
             try:
@@ -708,6 +799,19 @@ class PanelHandler(BaseHTTPRequestHandler):
             if len(parts) == 4 and parts[:2] == ["api", "runs"] and parts[3] == "messages":
                 response = queue_message(parts[2], body.get("text"), body.get("recipient", "foreman"))
                 return self.send_json(202, response)
+            if parsed.path == "/api/chat":
+                text = body.get("text")
+                if not isinstance(text, str) or not 1 <= len(text.strip()) <= 2000:
+                    return json_error(self, 400, "text must contain 1 to 2000 characters")
+                message_id = str(uuid.uuid4())
+                append_chat_event("user", "sent", text.strip(), message_id=message_id, recipient="codex")
+                threading.Thread(
+                    target=foreman_chat_turn,
+                    args=(text.strip(), message_id),
+                    daemon=True,
+                    name="ai-builder-foreman-chat",
+                ).start()
+                return self.send_json(202, {"message_id": message_id, "status": "sent"})
             if parsed.path == "/api/plan":
                 task, lead = body.get("task"), body.get("lead", "auto")
                 if not isinstance(task, str) or not 1 <= len(task.strip()) <= 500:
