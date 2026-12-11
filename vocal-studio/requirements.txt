@@ -1,0 +1,9 @@
+pedalboard==0.9.26
+noisereduce==3.0.3
+pyloudnorm==0.2.0
+soundfile==0.14.0
+numpy
+scipy
+fastapi==0.167.0
+uvicorn
+python-multipart
