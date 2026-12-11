@@ -221,6 +221,199 @@ function debleed(voc, beatMono, lag) {
   return { audio: y, removedDb: 10 * Math.log10((eBefore + 1e-12) / (eAfter + 1e-12)) };
 }
 
+/* ================= SUNO-STYLE VOCAL PRODUCTION ================= */
+var FHOP = 512; // pitch frames every 512 samples (11.6 ms)
+var NOTE = ["C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B"];
+
+/* Pitch tracker (YIN) on a 4x downsampled copy: returns f0 per frame (0 = not a sung/pitched sound) */
+function pitchTrack(x, progressCb) {
+  var ds = chain(x, [biquad("lp", 4000, 0, 0.707), biquad("lp", 4000, 0, 0.707)]);
+  var sr = SR / 4, m = Math.floor(ds.length / 4), y = new Float32Array(m);
+  for (var i = 0; i < m; i++) y[i] = ds[i * 4];
+  var W = 384, tMin = Math.floor(sr / 900), tMax = Math.ceil(sr / 65), hop = FHOP / 4;
+  var frames = Math.floor(x.length / FHOP) + 1, f0 = new Float32Array(frames), rms = new Float32Array(frames);
+  var d = new Float64Array(tMax + 1);
+  for (var f = 0; f < frames; f++) {
+    var o = f * hop - (W >> 1);
+    if (o < 0 || o + W + tMax >= m) continue;
+    var e = 0; for (i = 0; i < W; i++) e += y[o + i] * y[o + i];
+    rms[f] = Math.sqrt(e / W);
+    if (rms[f] < 1e-4) continue;
+    for (var t = tMin; t <= tMax; t++) {
+      var s = 0; for (i = 0; i < W; i++) { var df = y[o + i] - y[o + i + t]; s += df * df; } d[t] = s;
+    }
+    var run = 0, best = -1;
+    for (t = 1; t < tMin; t++) { var s0 = 0; for (i = 0; i < W; i++) { var q = y[o + i] - y[o + i + t]; s0 += q * q; } run += s0; }
+    for (t = tMin; t <= tMax; t++) {
+      run += d[t];
+      var cm = d[t] * t / (run + 1e-12);
+      if (cm < 0.13) { // first dip under the threshold, then walk to its bottom
+        while (t + 1 <= tMax) { var nr = run + d[t + 1], nc = d[t + 1] * (t + 1) / (nr + 1e-12); if (nc < cm) { t++; run = nr; cm = nc; } else break; }
+        best = t; break;
+      }
+    }
+    if (best > tMin && best < tMax) {
+      var a = d[best - 1], b = d[best], c = d[best + 1], den = a - 2 * b + c;
+      var tt = best + (den ? 0.5 * (a - c) / den : 0);
+      f0[f] = sr / tt;
+    }
+    if (progressCb && f % 2000 === 0) progressCb(f / frames);
+  }
+  // clean up: median of 5 removes single-frame octave jumps; drop tiny islands
+  var g = new Float32Array(frames);
+  for (f = 0; f < frames; f++) {
+    if (!f0[f]) continue;
+    var w = []; for (var k = -2; k <= 2; k++) if (f + k >= 0 && f + k < frames && f0[f + k]) w.push(f0[f + k]);
+    w.sort(function (p, q) { return p - q; }); g[f] = w.length >= 3 ? w[w.length >> 1] : 0;
+  }
+  return { f0: g, rms: rms };
+}
+
+/* Which key is the vocal in? (pitch-class histogram vs. Krumhansl major/minor profiles) */
+function detectKey(f0, rms) {
+  var hist = new Float64Array(12), tot = 0;
+  for (var f = 0; f < f0.length; f++) if (f0[f]) {
+    var midi = 69 + 12 * Math.log2(f0[f] / 440), pc = ((Math.round(midi) % 12) + 12) % 12;
+    hist[pc] += rms[f]; tot += rms[f];
+  }
+  var maj = [6.35, 2.23, 3.48, 2.33, 4.38, 4.09, 2.52, 5.19, 2.39, 3.66, 2.29, 2.88];
+  var min = [6.33, 2.68, 3.52, 5.38, 2.60, 3.53, 2.54, 4.75, 3.98, 2.69, 3.34, 3.17];
+  function corr(p, root) {
+    var mh = 0, mp = 0, i; for (i = 0; i < 12; i++) { mh += hist[i] / 12; mp += p[i] / 12; }
+    var n = 0, a = 0, b = 0;
+    for (i = 0; i < 12; i++) { var h = hist[(i + root) % 12] - mh, q = p[i] - mp; n += h * q; a += h * h; b += q * q; }
+    return n / Math.sqrt(a * b + 1e-12);
+  }
+  var best = { score: -2, root: 0, minor: false };
+  for (var r = 0; r < 12; r++) {
+    var c1 = corr(maj, r), c2 = corr(min, r);
+    if (c1 > best.score) best = { score: c1, root: r, minor: false };
+    if (c2 > best.score) best = { score: c2, root: r, minor: true };
+  }
+  var steps = best.minor ? [0, 2, 3, 5, 7, 8, 10] : [0, 2, 4, 5, 7, 9, 11];
+  best.scale = steps.map(function (s) { return (s + best.root) % 12; });
+  best.name = NOTE[best.root] + (best.minor ? " minor" : " major");
+  best.pitched = tot;
+  return best;
+}
+function inScale(midi, scale) { return scale.indexOf(((midi % 12) + 12) % 12) >= 0; }
+function snapMidi(midi, scale) { // nearest note that's in the key
+  var base = Math.floor(midi), best = base, bd = 99;
+  for (var c = base - 2; c <= base + 3; c++) if (inScale(c, scale) && Math.abs(c - midi) < bd) { bd = Math.abs(c - midi); best = c; }
+  return best;
+}
+function scaleStep(note, steps, scale) { // move up N notes inside the key
+  var n = note; while (steps > 0) { n++; if (inScale(n, scale)) steps--; } return n;
+}
+
+/* Pitch shifter (PSOLA): cuts the voice into one-vibration slices and re-spaces them.
+   Shifting changes the note without changing speed or the person's voice character. */
+function psola(x, f0, ratio, gainFr) {
+  var n = x.length, out = new Float32Array(n), ws = new Float32Array(n);
+  function fr(t) { return Math.min(f0.length - 1, Math.max(0, Math.round(t / FHOP))); }
+  function per(t) { var f = f0[fr(t)]; return Math.round(f ? clamp(SR / f, SR / 900, SR / 60) : 441); }
+  var marks = [], pers = [];
+  for (var ta = 0; ta < n; ) { var P = per(ta); marks.push(ta); pers.push(P); ta += P; }
+  var k = 0;
+  for (var ts = 0; ts < n; ) {
+    while (k + 1 < marks.length && Math.abs(marks[k + 1] - ts) <= Math.abs(marks[k] - ts)) k++;
+    var a = marks[k], Pk = pers[k], fi = fr(a), r = f0[fi] ? clamp(ratio[fi], 0.7, 1.45) : 1;
+    var g = gainFr ? gainFr[fi] : 1, c = Math.round(ts);
+    for (var j = -Pk; j <= Pk; j++) {
+      var si = a + j, di = c + j; if (si < 0 || si >= n || di < 0 || di >= n) continue;
+      var w = 0.5 + 0.5 * Math.cos(Math.PI * j / Pk);
+      out[di] += x[si] * w * g; ws[di] += w;
+    }
+    ts += Pk / r;
+  }
+  for (var i = 0; i < n; i++) out[i] = ws[i] > 0.05 ? out[i] / Math.max(ws[i], 0.5) : 0;
+  return out;
+}
+
+/* Build the auto-tune ratios. strength 1 + speed 0 = hard snap (robotic); lower = natural. */
+function tuneRatios(f0, key, strength, speedMs) {
+  var a = speedMs > 0 ? Math.exp(-FHOP / SR / (speedMs / 1000)) : 0, corr = 0, ratio = new Float32Array(f0.length), moved = 0, cnt = 0;
+  for (var f = 0; f < f0.length; f++) {
+    if (!f0[f]) { ratio[f] = 1; corr = 0; continue; }
+    var midi = 69 + 12 * Math.log2(f0[f] / 440), want = (snapMidi(midi, key.scale) - midi) * strength;
+    corr = a * corr + (1 - a) * want;
+    ratio[f] = Math.pow(2, corr / 12); moved += Math.abs(corr); cnt++;
+  }
+  return { ratio: ratio, avgCents: cnt ? moved / cnt * 100 : 0 };
+}
+function harmonyRatios(f0, key, steps) { // a third (2 key-steps) above the corrected note
+  var ratio = new Float32Array(f0.length), gain = new Float32Array(f0.length), run = 0;
+  for (var f = 0; f < f0.length; f++) {
+    if (!f0[f]) { ratio[f] = 1; run = 0; continue; }
+    var midi = 69 + 12 * Math.log2(f0[f] / 440), tgt = scaleStep(snapMidi(midi, key.scale), steps, key.scale);
+    ratio[f] = Math.pow(2, (tgt - midi) / 12); run++;
+  }
+  // only sing harmony on held notes (>= ~120 ms), fading in/out smoothly
+  var held = new Float32Array(f0.length);
+  for (f = 0; f < f0.length; ) {
+    if (!f0[f]) { f++; continue; }
+    var s = f; while (f < f0.length && f0[f]) f++;
+    if ((f - s) * FHOP / SR >= 0.12) for (var q = s; q < f; q++) held[q] = 1;
+  }
+  var gg = 0; for (f = 0; f < f0.length; f++) { gg = 0.75 * gg + 0.25 * held[f]; gain[f] = gg; }
+  return { ratio: ratio, gain: gain };
+}
+
+/* Doubles: copies that drift a few ms late/early and wobble slightly in pitch, like a second take */
+function doubleTrack(x, baseMs, seed) {
+  var n = x.length, y = new Float32Array(n), rnd = seed, ph = 0, target = 0, cur = 0;
+  function rand() { rnd = (rnd * 16807) % 2147483647; return rnd / 2147483647; }
+  for (var i = 0; i < n; i++) {
+    if (i % 4410 === 0) target = rand() * 2 - 1;             // new drift target every 0.1 s
+    cur += (target - cur) * 0.00012;                         // glide toward it slowly
+    var d = (baseMs + cur * 6) / 1000 * SR, p = i - d, i0 = Math.floor(p), fr = p - i0;
+    if (i0 >= 0 && i0 + 1 < n) y[i] = x[i0] * (1 - fr) + x[i0 + 1] * fr;
+  }
+  return filt(y, biquad("lp", 9000, 0, 0.707));
+}
+
+/* Tempo from the beat (for timing the echoes) */
+function estimateBpm(chans) {
+  var x = chans[0], H = 512, nF = Math.floor(x.length / H), env = new Float32Array(nF), prev = 0;
+  for (var f = 0; f < nF; f++) { var e = 0; for (var i = f * H; i < f * H + H; i++) e += x[i] * x[i]; e = Math.log(e + 1e-9); env[f] = Math.max(0, e - prev); prev = e; }
+  function score(bpm) {
+    var lag = 60 / bpm * SR / H, s = 0;
+    for (var f = 0; f + lag + 1 < nF; f++) { var l0 = Math.floor(f + lag), fr = f + lag - l0; s += env[f] * (env[l0] * (1 - fr) + env[l0 + 1] * fr); }
+    return s / nF;
+  }
+  // a real beat repeats at 1 beat AND at 2 beats; hi-hats alone repeat at half a beat, so reward both
+  var best = 0, bestBpm = 90;
+  for (var bpm = 60; bpm <= 160; bpm += 0.5) {
+    var sc = score(bpm) + 0.5 * score(bpm / 2);
+    if (sc > best) { best = sc; bestBpm = bpm; }
+  }
+  return bestBpm;
+}
+
+/* Echo on the last word of each line, bouncing left-right */
+function lineEndEchoes(x, detect, delaySec, fb) { // detect = the vocal before compression, where pauses are clear
+  var n = x.length, H = 512, nF = Math.ceil(n / H), r = new Float32Array(nF);
+  for (var f = 0; f < nF; f++) { var e = 0, c = 0; for (var i = f * H; i < Math.min(n, f * H + H); i++) { e += detect[i] * detect[i]; c++; } r[f] = 10 * Math.log10(e / Math.max(1, c) + 1e-12); }
+  var thr = percentile(r, 70) - 18, send = new Float32Array(n), lines = 0;
+  var quiet = Math.round(0.2 * SR / H), tail = Math.round(0.35 * SR / H);
+  for (f = 1; f < nF - quiet; f++) {
+    if (r[f - 1] > thr && r[f] <= thr) {             // a line just ended...
+      var silent = true; for (var q = f; q < f + quiet; q++) if (r[q] > thr) { silent = false; break; }
+      if (!silent) continue;                         // ...and a real pause follows
+      lines++;
+      var s0 = Math.max(0, (f - tail) * H), s1 = Math.min(n, f * H + 2048);
+      for (i = s0; i < s1; i++) { var t = (i - s0) / (s1 - s0), w = Math.min(1, t * 10, (1 - t) * 10); send[i] = x[i] * w; }
+    }
+  }
+  send = chain(send, [biquad("hp", 500, 0, 0.707), biquad("lp", 6000, 0, 0.707)]);
+  var d = Math.round(delaySec * SR), L = new Float32Array(n), R = new Float32Array(n);
+  for (i = 0; i < n; i++) {                          // ping-pong delay
+    L[i] = (i >= d ? send[i - d] + fb * R[i - d] : 0);
+    R[i] = (i >= d ? fb * L[i - d] : 0);
+  }
+  return { L: L, R: R, lines: lines };
+}
+
 /* ---------------- dynamics (hand-written, no auto-gain) ---------------- */
 function detectorDb(x, ms) { // smoothed RMS level of each sample, in dB
   var a = Math.exp(-1 / (ms / 1000 * SR)), p = 0, out = new Float32Array(x.length);
@@ -381,6 +574,27 @@ function run(vocalChans, beatChans, opt, progress) {
   add("Cleanup", "Softened breaths and room sound between lines", "Keeps the gaps quiet without chopping your words off.");
 
   /* ---- MIX ---- */
+  var cleanVocal = Float32Array.from(mono); // kept for finding pauses later
+  /* ---- SUNO-STYLE: AUTO-TUNE ---- */
+  var tuneMode = opt.tune || "off", pt = null, key = null;
+  if (tuneMode !== "off" || opt.harmony) {
+    progress("Finding your notes…", 0.53);
+    pt = pitchTrack(mono, function (p) { progress("Finding your notes…", 0.53 + p * 0.04); });
+    key = detectKey(pt.f0, pt.rms);
+    var voicedPct = 0; for (i = 0; i < pt.f0.length; i++) if (pt.f0[i]) voicedPct++;
+    voicedPct = voicedPct / pt.f0.length;
+    stats.key = key.name;
+  }
+  if (tuneMode !== "off" && key) {
+    progress("Auto-tuning…", 0.57);
+    var hard = tuneMode === "hard";
+    var tr = tuneRatios(pt.f0, key, hard ? 1 : 0.75, hard ? 0 : 60);
+    mono = psola(mono, pt.f0, tr.ratio);
+    add("Vocal", "Auto-tuned to " + key.name + (hard ? " (hard, melodic-rap sound)" : " (subtle)"),
+      "We found the key from the notes in your voice and pulled each note onto it " + (hard ? "instantly. That snap is the robotic sound on a lot of melodic rap." : "gently, so it's polished but still sounds like you.") +
+      " Notes moved an average of " + Math.round(tr.avgCents) + " cents (100 cents = one piano key).");
+  }
+
   progress("Mixing: EQ…", 0.58);
   var sp = spectrum(mono), ref = bandDb(sp, 1000, 4000);
   var mud = bandDb(sp, 200, 450) - ref, boxy = bandDb(sp, 450, 900) - ref, harsh = bandDb(sp, 2500, 4500) - bandDb(sp, 1000, 2500);
@@ -416,10 +630,39 @@ function run(vocalChans, beatChans, opt, progress) {
   }
   add("Mix", "Softened harsh S sounds (up to " + Math.round(maxRed) + " dB on the worst)", "Sharp S, SH and T sounds get painful once compression and EQ add brightness.");
 
+  if (opt.sheen) { // parallel exciter: a little grit + shine on the top end
+    var ex = filtfilt(mono, [biquad("hp", 2500, 0, 0.707)]);
+    for (i = 0; i < mono.length; i++) mono[i] += Math.tanh(ex[i] * 4) * 0.12;
+    add("Vocal", "Added sheen (a touch of bright grit on top)", "That expensive, glossy edge on modern vocals: harmonics added only to the high end.");
+  }
+
+  progress("Stacking your vocals…", 0.75);
+  var L = Float32Array.from(mono), R = Float32Array.from(mono), verbSend = Float32Array.from(mono);
+  if (opt.doubles) {
+    var dL = doubleTrack(mono, 18, 1234567), dR = doubleTrack(mono, 27, 7654321), gD = Math.pow(10, -8 / 20);
+    for (i = 0; i < L.length; i++) { L[i] += dL[i] * gD; R[i] += dR[i] * gD; }
+    add("Vocal", "Doubled your vocal, left and right", "Two copies that drift a few milliseconds and wobble a hair in pitch, like recording the verse two more times. Makes the vocal thick and wide.");
+  }
+  if (opt.harmony && key) {
+    progress("Singing your harmonies…", 0.77);
+    var hr3 = harmonyRatios(pt.f0, key, 2), hup = psola(mono, pt.f0, hr3.ratio, hr3.gain);
+    var hr5 = harmonyRatios(pt.f0, key, 4), h5 = psola(mono, pt.f0, hr5.ratio, hr5.gain), gH = Math.pow(10, -11 / 20);
+    for (i = 0; i < L.length; i++) { L[i] += (hup[i] * 0.8 + h5[i] * 0.45) * gH; R[i] += (hup[i] * 0.45 + h5[i] * 0.8) * gH; verbSend[i] += (hup[i] + h5[i]) * gH; }
+    add("Vocal", "Added harmonies in " + key.name, "Your own voice, pitched up a third and a fifth inside the key, on the notes you hold. Rapid-fire bars stay solo so they stay clear.");
+  }
+  if (opt.echoes) {
+    var bpm = hasBeat ? estimateBpm(beatChans) : 0, q = bpm ? 60 / bpm : 0.333;
+    var dsec = q > 0.6 ? q / 2 : q;
+    var le = lineEndEchoes(mono, cleanVocal, dsec, 0.35), gE = Math.pow(10, -7 / 20);
+    for (i = 0; i < L.length; i++) { L[i] += le.L[i] * gE; R[i] += le.R[i] * gE; }
+    if (le.lines) add("Vocal", "Echoed the last word of " + le.lines + " lines" + (bpm ? ", timed to your beat" : ""),
+      "The ad-lib echo that bounces left and right at the end of a bar. Only on line endings, so it never muddies your words.");
+    else add("Vocal", "Skipped line-end echoes", "We didn't find any pauses between your lines, so there was no spot for an echo without stepping on your words.");
+  }
+
   progress("Mixing: space…", 0.78);
-  var L = Float32Array.from(mono), R = Float32Array.from(mono);
   if (style.verb > 0) {
-    var hpIn = filt(mono, biquad("hp", 300, 0, 0.707));
+    var hpIn = filt(verbSend, biquad("hp", 300, 0, 0.707));
     var vl = freeverb(hpIn, style.room, 0.6, 0), vr = freeverb(hpIn, style.room, 0.6, 23);
     for (i = 0; i < L.length; i++) { L[i] += vl[i] * style.verb; R[i] += vr[i] * style.verb; }
     add("Mix", "Added reverb (" + Math.round(style.verb * 100) + "% blend)", "A little room sound so the voice doesn't feel stuck in a closet.");
@@ -519,7 +762,7 @@ function peaks(chans, bins) {
 }
 
 /* ---------------- worker / node glue ---------------- */
-if (typeof module !== "undefined") module.exports = { findLag: findLag, debleed: debleed, run: run, lufs: lufs, toMp3: toMp3, STYLES: STYLES, TARGETS: TARGETS, SR: SR };
+if (typeof module !== "undefined") module.exports = { _bpm: estimateBpm, _pitchTrack: pitchTrack, _detectKey: detectKey, _tuneRatios: tuneRatios, _psola: psola, _harmonyRatios: harmonyRatios, findLag: findLag, debleed: debleed, run: run, lufs: lufs, toMp3: toMp3, STYLES: STYLES, TARGETS: TARGETS, SR: SR };
 if (typeof importScripts === "function") {
   self.onmessage = function (e) {
     try {

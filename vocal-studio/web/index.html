@@ -39,6 +39,7 @@ h1{font:400 clamp(32px,8vw,48px)/1.05 "Archivo Black",Impact,sans-serif;margin:0
 .drop input{position:absolute;opacity:0;width:1px;height:1px}
 .hint{font-size:14px;color:var(--dim);margin:10px 0 0}
 .chips{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px}
+.chips.three{grid-template-columns:repeat(3,minmax(0,1fr))}
 .chips label{position:relative}
 .chips input{position:absolute;opacity:0}
 .chips span{display:flex;align-items:center;justify-content:center;min-height:48px;border:1px solid var(--line);border-radius:12px;font-weight:600;cursor:pointer;text-align:center;padding:6px}
@@ -131,6 +132,19 @@ li small{display:block;color:var(--dim);font-size:14px}
       <label><input type="radio" name="loud" value="streaming" checked><span>Streaming</span></label>
       <label><input type="radio" name="loud" value="loud"><span>Loud (mixtape)</span></label>
     </div>
+
+    <p class="step" style="margin-top:22px">4 · Studio vocal <span style="color:var(--dim);font-weight:400">(the polished, produced sound)</span></p>
+    <p class="sub" style="margin-top:0">Auto-tune</p>
+    <div class="chips three" role="radiogroup" aria-label="Auto-tune">
+      <label><input type="radio" name="tune" value="off"><span>Off</span></label>
+      <label><input type="radio" name="tune" value="subtle" checked><span>Subtle</span></label>
+      <label><input type="radio" name="tune" value="hard"><span>Hard</span></label>
+    </div>
+    <p class="hint">Subtle polishes notes but still sounds like you. Hard is the robotic melodic-rap snap.</p>
+    <label class="check"><input type="checkbox" id="fxDoubles" checked> <span><b>Doubles</b>: thick, wide vocal, like you recorded it 3 times</span></label>
+    <label class="check"><input type="checkbox" id="fxEchoes" checked> <span><b>Line-end echoes</b>: the last word bounces left and right</span></label>
+    <label class="check"><input type="checkbox" id="fxSheen" checked> <span><b>Sheen</b>: glossy, bright top end</span></label>
+    <label class="check"><input type="checkbox" id="fxHarmony"> <span><b>Harmonies</b>: your voice singing higher notes in key on held notes (best for melodic hooks)</span></label>
 
     <button type="submit" class="go" id="go" style="margin-top:22px">Mix &amp; Master It</button>
     <div class="meter" id="meter" hidden><i id="bar"></i></div>
@@ -336,6 +350,9 @@ $("form").addEventListener("submit", async e => {
       loudness: document.querySelector("input[name=loud]:checked").value,
       offsetMs: bf ? Math.max(-2000, Math.min(2000, +$("offset").value || 0)) : 0,
       bleed: !!bf && $("bleed").checked,
+      tune: document.querySelector("input[name=tune]:checked").value,
+      doubles: $("fxDoubles").checked, echoes: $("fxEchoes").checked,
+      sheen: $("fxSheen").checked, harmony: $("fxHarmony").checked,
       recOffsetMs: recorded && !$("vocal").files[0] ? recOffsetMs : 0
     };
     const res = await new Promise((ok, bad) => {
