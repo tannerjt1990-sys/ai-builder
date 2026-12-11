@@ -64,6 +64,12 @@ audio{width:100%;margin:4px 0}
 .pills{display:flex;flex-wrap:wrap;gap:6px;margin:12px 0}
 .pill{border:1px solid var(--line);border-radius:999px;padding:3px 11px;font-size:13px;color:var(--dim);white-space:nowrap}
 .pill b{color:var(--ink)}
+.recrow{display:flex;align-items:center;gap:12px;margin-top:12px}
+.rec{background:var(--redsoft);color:var(--red);display:inline-flex;align-items:center;gap:10px}
+.rec .dot{width:12px;height:12px;border-radius:50%;background:var(--red)}
+.rec.on{background:var(--red);color:#fff}.rec.on .dot{background:#fff;border-radius:2px}
+.timer{font:700 18px Inter,sans-serif;font-variant-numeric:tabular-nums;color:var(--red)}
+.dl{display:flex;align-items:center;justify-content:center;width:100%;min-height:48px;border-radius:14px;background:var(--ok);color:#fff;font-weight:700;text-decoration:none}
 .save{width:100%;background:var(--ok);color:#fff}
 :root[data-theme=dark] .save{color:#07210f}
 @media (prefers-color-scheme:dark){:root:not([data-theme=light]) .save{color:#07210f}}
@@ -81,14 +87,18 @@ li small{display:block;color:var(--dim);font-size:14px}
   <h1><span class="air" aria-hidden="true"></span>One Take Studio</h1>
   <p class="lede">You make the song. This makes it sound like a record. Your voice and your words stay yours. It only works on the sound.</p>
 
-  <form id="form" class="strip">
+  <form id="form" class="strip" novalidate>
     <p class="step">1 · Your vocal</p>
     <label class="drop" id="vDrop">
       <input type="file" id="vocal" accept="audio/*,video/*,.m4a,.mp3,.wav,.aac,.ogg,.webm">
       <strong id="vName">Tap to pick your rap</strong>
       <span>Voice memo, mp3, wav, m4a: anything</span>
     </label>
-    <p class="hint">No mic button here. Record in your phone's voice memo or recorder app, then pick the file. Rapped over a beat? Wear headphones so the beat isn't in your vocal.</p>
+    <div class="recrow">
+      <button type="button" class="rec" id="recBtn"><span class="dot" aria-hidden="true"></span><span id="recLabel">Record here</span></button>
+      <span class="timer" id="timer" aria-live="off"></span>
+    </div>
+    <p class="hint" id="recHint">Tap Record and rap. Add your beat first (step 2) and it plays while you record. <b>Wear headphones</b> so the beat doesn't leak into your mic.</p>
 
     <p class="step" style="margin-top:22px">2 · Your beat <span style="color:var(--dim);font-weight:400">(optional)</span></p>
     <label class="drop" id="bDrop">
@@ -98,7 +108,7 @@ li small{display:block;color:var(--dim);font-size:14px}
     </label>
     <div id="nudgeBox" hidden>
       <p class="sub">Timing nudge</p>
-      <div class="nudge"><input type="number" id="offset" value="0" step="10" min="-2000" max="2000" inputmode="numeric"><span class="hint" style="margin:0">ms. Leave at 0 unless you sound early or late. + moves you later.</span></div>
+      <div class="nudge"><input type="number" id="offset" value="0" step="1" min="-2000" max="2000" inputmode="numeric"><span class="hint" style="margin:0">ms. Leave at 0 unless you sound early or late. + moves you later.</span></div>
     </div>
 
     <p class="step" style="margin-top:22px">3 · Your sound</p>
@@ -130,6 +140,7 @@ li small{display:block;color:var(--dim);font-size:14px}
     <p class="hint" style="margin-top:4px">Flip Before/After while it plays. Both are set to the same loudness so the comparison is fair.</p>
     <div class="pills" id="pills"></div>
     <button type="button" class="save" id="save" hidden>Save MP3</button>
+    <a class="dl" id="dl" download="one-take-mastered.mp3" hidden>Save MP3</a>
     <div class="msg" id="saveMsg"></div>
   </section>
 
@@ -145,7 +156,7 @@ li small{display:block;color:var(--dim);font-size:14px}
 {
 const $ = id => document.getElementById(id);
 const SR = 44100;
-let worker = null, result = null, mode = "after", urls = {}, downloads = null;
+let worker = null, result = null, mode = "after", urls = {}, downloads = null, recorded = null;
 
 // show picked file names
 function pick(inp, nameEl, drop, empty) {
@@ -157,7 +168,58 @@ function pick(inp, nameEl, drop, empty) {
   });
 }
 pick($("vocal"), $("vName"), $("vDrop"), "Tap to pick your rap");
+$("vocal").addEventListener("change", () => { if ($("vocal").files[0]) { recorded = null; $("timer").textContent = ""; } });
 pick($("beat"), $("bName"), $("bDrop"), "Tap to add the beat");
+
+// ---- record from the mic (works on a normal website; Claude's viewer blocks the mic) ----
+let rec = null, chunks = [], beatEl = null, tick = null, t0 = 0, beatStartMs = null;
+function fmt(ms) { const s = Math.floor(ms / 1000); return Math.floor(s / 60) + ":" + String(s % 60).padStart(2, "0"); }
+function stopAll() {
+  if (beatEl) { beatEl.pause(); beatEl = null; }
+  clearInterval(tick);
+  $("recBtn").classList.remove("on"); $("recLabel").textContent = "Record again";
+}
+$("recBtn").addEventListener("click", async () => {
+  if (rec && rec.state === "recording") { rec.stop(); return; }
+  let stream;
+  try {
+    if (!navigator.mediaDevices || !window.MediaRecorder) throw new Error("unsupported");
+    stream = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: false, noiseSuppression: false, autoGainControl: false } });
+  } catch (err) {
+    $("recHint").textContent = inClaude
+      ? "Claude's app blocks the microphone on its pages. Open the website version of One Take Studio to record, or record in your voice memo app and pick the file above."
+      : "Couldn't use the mic. Allow microphone access for this site in your browser settings, then try again.";
+    $("recHint").classList.add("err");
+    return;
+  }
+  $("recHint").classList.remove("err");
+  chunks = []; beatStartMs = null;
+  rec = new MediaRecorder(stream);
+  rec.ondataavailable = e => { if (e.data.size) chunks.push(e.data); };
+  rec.onstop = () => {
+    stream.getTracks().forEach(t => t.stop());
+    stopAll();
+    const type = rec.mimeType || "audio/webm";
+    recorded = new File(chunks, "recording." + (type.includes("mp4") ? "m4a" : type.includes("ogg") ? "ogg" : "webm"), { type });
+    $("vocal").value = ""; $("vName").textContent = "✓ Your recording (" + fmt(performance.now() - t0) + ")"; $("vDrop").classList.add("has");
+    $("timer").textContent = "";
+    // the beat started a moment after the mic did: line them back up
+    if (beatStartMs != null) $("offset").value = -Math.round(beatStartMs);
+  };
+  rec.onstart = () => {
+    t0 = performance.now();
+    const bf = $("beat").files[0];
+    if (bf) {
+      beatEl = new Audio(URL.createObjectURL(bf));
+      beatEl.addEventListener("playing", () => { if (beatStartMs == null) beatStartMs = performance.now() - t0; }, { once: true });
+      beatEl.play().catch(() => {});
+    }
+  };
+  rec.start(250);
+  $("recBtn").classList.add("on"); $("recLabel").textContent = "Stop";
+  tick = setInterval(() => { $("timer").textContent = fmt(performance.now() - t0); }, 250);
+});
+const inClaude = !!window.claude || /claude(usercontent)?\.(ai|com)/.test(document.referrer);
 
 // turn any audio file into raw sound at 44.1 kHz
 async function decode(file) {
@@ -185,7 +247,7 @@ function getWorker() {
 
 $("form").addEventListener("submit", async e => {
   e.preventDefault();
-  const vf = $("vocal").files[0], bf = $("beat").files[0];
+  const vf = $("vocal").files[0] || recorded, bf = $("beat").files[0];
   if (!vf) { $("msg").innerHTML = '<span class="err">Pick your vocal first.</span>'; return; }
   $("go").disabled = true; $("app").classList.add("busy"); $("meter").hidden = false;
   setProgress("Opening your files…", 0.02);
@@ -233,6 +295,7 @@ function show(res) {
     const li = document.createElement("li"), em = document.createElement("em"), sm = document.createElement("small");
     em.textContent = st.stage; sm.textContent = st.why; li.append(em, st.what, sm); return li;
   }));
+  $("dl").href = urls.after; $("dl").hidden = !!downloads;
   $("result").hidden = false; $("stepsBox").hidden = false; $("saveMsg").textContent = "";
   drawWave();
   $("result").scrollIntoView({ behavior: matchMedia("(prefers-reduced-motion: reduce)").matches ? "auto" : "smooth" });
@@ -277,8 +340,7 @@ $("bAfter").addEventListener("click", () => result && setMode("after"));
 // saving needs the platform's downloads permission
 (async () => {
   try { downloads = window.claude ? await window.claude.use("downloads") : null; } catch (e) { downloads = null; }
-  if (downloads) $("save").hidden = false;
-  else $("saveMsg").textContent = "";
+  if (downloads) { $("save").hidden = false; $("dl").hidden = true; }
 })();
 $("save").addEventListener("click", async () => {
   if (!result || !downloads) return;
