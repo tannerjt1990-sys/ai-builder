@@ -1,0 +1,301 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>One Take Studio</title>
+<meta name="claude:search" content="A phone-friendly studio that mixes and masters a rapper's own vocal recording, alone or over their beat. Upload a voice memo, pick a style, and it cleans noise, EQs, compresses, de-esses, adds space and masters to release loudness, with a before/after switch and an MP3 to save. Like an automatic mixing engineer or AI mastering app.">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=Archivo+Black&family=Inter:wght@400;600;700&display=swap" rel="stylesheet">
+<style>
+/* VOICE: a booth at 2am. Confident, few words, all action.
+   IDEA: the page behaves like a recording-studio channel strip with a red ON-AIR light.
+   PICTURE: the working tool itself, crowned by a live waveform of your track (before vs after).
+   COLOUR and TYPE: warm studio black, bone white, ON-AIR red; Archivo Black titles, Inter body.
+   LAYOUT: one calm column, steps top to bottom, result directly under the button. */
+:root{color-scheme:light dark;
+  --bg:light-dark(#f2ebe1,#141010);--panel:light-dark(#fffaf3,#1d1817);--line:light-dark(#dccfbe,#352c2a);
+  --ink:light-dark(#1b1514,#f2ebe1);--dim:light-dark(#6d605a,#a3958d);--red:#e8321f;--redsoft:light-dark(#fde1dc,#3a1714);
+  --ok:light-dark(#156b3a,#4fd08a)}
+:root[data-theme=light]{color-scheme:light}:root[data-theme=dark]{color-scheme:dark}
+*{box-sizing:border-box;min-width:0}
+body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.55 Inter,system-ui,sans-serif;overflow-x:clip}
+main{max-width:640px;margin:0 auto;padding:clamp(20px,4vw,40px) 16px 64px}
+h1{font:400 clamp(32px,8vw,48px)/1.05 "Archivo Black",Impact,sans-serif;margin:0;display:flex;align-items:center;gap:12px;text-wrap:balance}
+.air{flex:none;width:14px;height:14px;border-radius:50%;background:var(--red);box-shadow:0 0 0 4px var(--redsoft),0 0 18px var(--red)}
+.busy .air{animation:pulse 1s infinite}
+@keyframes pulse{50%{opacity:.35}}
+@media (prefers-reduced-motion:reduce){.busy .air{animation:none}}
+.lede{color:var(--dim);margin:8px 0 24px;max-width:52ch}
+.strip{background:var(--panel);border:1px solid var(--line);border-radius:18px;padding:20px;margin-bottom:16px}
+.step{font:700 13px/1 Inter,sans-serif;color:var(--red);margin:0 0 10px}
+.strip+.strip{margin-top:0}
+.drop{display:block;border:2px dashed var(--line);border-radius:14px;padding:22px 16px;text-align:center;cursor:pointer;transition:border-color .15s}
+.drop:hover,.drop:focus-within{border-color:var(--red)}
+.drop strong{display:block;font-size:17px}
+.drop span{color:var(--dim);font-size:14px}
+.drop.has{border-style:solid;border-color:var(--ok)}
+.drop.has strong{color:var(--ok)}
+.drop input{position:absolute;opacity:0;width:1px;height:1px}
+.hint{font-size:14px;color:var(--dim);margin:10px 0 0}
+.chips{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px}
+.chips label{position:relative}
+.chips input{position:absolute;opacity:0}
+.chips span{display:flex;align-items:center;justify-content:center;min-height:48px;border:1px solid var(--line);border-radius:12px;font-weight:600;cursor:pointer;text-align:center;padding:6px}
+.chips input:checked+span{background:var(--ink);color:var(--bg);border-color:var(--ink)}
+.chips input:focus-visible+span{outline:3px solid var(--red);outline-offset:2px}
+.sub{font-weight:600;margin:16px 0 8px}
+.nudge{display:flex;align-items:center;gap:10px}
+.nudge input{width:110px;font:16px Inter,sans-serif;padding:10px;border-radius:10px;border:1px solid var(--line);background:var(--bg);color:var(--ink)}
+button{font:700 16px Inter,sans-serif;border:0;border-radius:14px;min-height:48px;padding:12px 18px;cursor:pointer}
+button:focus-visible{outline:3px solid var(--red);outline-offset:2px}
+.go{width:100%;background:var(--red);color:#fff;font-size:19px;min-height:60px}
+.go:disabled{opacity:.55;cursor:wait}
+.meter{height:10px;border-radius:5px;background:var(--line);overflow:hidden;margin-top:14px}
+.meter i{display:block;height:100%;width:0;background:var(--red);transition:width .2s}
+.msg{font-size:14px;color:var(--dim);margin-top:8px;min-height:22px}
+.err{color:var(--red);font-weight:600}
+.wave{position:relative;height:120px;border-radius:12px;background:var(--bg);overflow:hidden;margin-bottom:12px}
+.wave canvas{position:absolute;inset:0;width:100%;height:100%}
+.ab{display:grid;grid-template-columns:1fr 1fr;gap:8px;margin-bottom:10px}
+.ab button{background:var(--bg);color:var(--dim);border:1px solid var(--line)}
+.ab button[aria-pressed=true]{background:var(--ink);color:var(--bg);border-color:var(--ink)}
+audio{width:100%;margin:4px 0}
+.pills{display:flex;flex-wrap:wrap;gap:6px;margin:12px 0}
+.pill{border:1px solid var(--line);border-radius:999px;padding:3px 11px;font-size:13px;color:var(--dim);white-space:nowrap}
+.pill b{color:var(--ink)}
+.save{width:100%;background:var(--ok);color:#fff}
+:root[data-theme=dark] .save{color:#07210f}
+@media (prefers-color-scheme:dark){:root:not([data-theme=light]) .save{color:#07210f}}
+ol{margin:0;padding-left:22px}
+li{margin-bottom:12px}
+li em{font-style:normal;font-size:12px;font-weight:700;color:var(--red);margin-right:6px}
+li small{display:block;color:var(--dim);font-size:14px}
+.foot{font-size:13px;color:var(--dim);text-align:center;margin-top:24px}
+.foot a{color:var(--dim)}
+[hidden]{display:none!important}
+</style>
+</head>
+<body>
+<main id="app">
+  <h1><span class="air" aria-hidden="true"></span>One Take Studio</h1>
+  <p class="lede">You make the song. This makes it sound like a record. Your voice and your words stay yours. It only works on the sound.</p>
+
+  <form id="form" class="strip">
+    <p class="step">1 · Your vocal</p>
+    <label class="drop" id="vDrop">
+      <input type="file" id="vocal" accept="audio/*,video/*,.m4a,.mp3,.wav,.aac,.ogg,.webm">
+      <strong id="vName">Tap to pick your rap</strong>
+      <span>Voice memo, mp3, wav, m4a: anything</span>
+    </label>
+    <p class="hint">No mic button here. Record in your phone's voice memo or recorder app, then pick the file. Rapped over a beat? Wear headphones so the beat isn't in your vocal.</p>
+
+    <p class="step" style="margin-top:22px">2 · Your beat <span style="color:var(--dim);font-weight:400">(optional)</span></p>
+    <label class="drop" id="bDrop">
+      <input type="file" id="beat" accept="audio/*,.m4a,.mp3,.wav">
+      <strong id="bName">Tap to add the beat</strong>
+      <span>Skip this for an a cappella</span>
+    </label>
+    <div id="nudgeBox" hidden>
+      <p class="sub">Timing nudge</p>
+      <div class="nudge"><input type="number" id="offset" value="0" step="10" min="-2000" max="2000" inputmode="numeric"><span class="hint" style="margin:0">ms. Leave at 0 unless you sound early or late. + moves you later.</span></div>
+    </div>
+
+    <p class="step" style="margin-top:22px">3 · Your sound</p>
+    <div class="chips" role="radiogroup" aria-label="Style">
+      <label><input type="radio" name="style" value="clean" checked><span>Clean</span></label>
+      <label><input type="radio" name="style" value="trap"><span>Trap</span></label>
+      <label><input type="radio" name="style" value="boombap"><span>Boom Bap</span></label>
+      <label><input type="radio" name="style" value="melodic"><span>Melodic / R&amp;B</span></label>
+    </div>
+    <p class="sub">Loudness</p>
+    <div class="chips" role="radiogroup" aria-label="Loudness">
+      <label><input type="radio" name="loud" value="streaming" checked><span>Streaming</span></label>
+      <label><input type="radio" name="loud" value="loud"><span>Loud (mixtape)</span></label>
+    </div>
+
+    <button type="submit" class="go" id="go" style="margin-top:22px">Mix &amp; Master It</button>
+    <div class="meter" id="meter" hidden><i id="bar"></i></div>
+    <div class="msg" id="msg" role="status"></div>
+  </form>
+
+  <section class="strip" id="result" hidden>
+    <p class="step">Your track</p>
+    <div class="wave"><canvas id="wave" aria-label="Waveform of your track"></canvas></div>
+    <div class="ab">
+      <button type="button" id="bBefore" aria-pressed="false">Before</button>
+      <button type="button" id="bAfter" aria-pressed="true">After</button>
+    </div>
+    <audio id="player" controls preload="auto"></audio>
+    <p class="hint" style="margin-top:4px">Flip Before/After while it plays. Both are set to the same loudness so the comparison is fair.</p>
+    <div class="pills" id="pills"></div>
+    <button type="button" class="save" id="save" hidden>Save MP3</button>
+    <div class="msg" id="saveMsg"></div>
+  </section>
+
+  <section class="strip" id="stepsBox" hidden>
+    <p class="step">What we did &amp; why</p>
+    <ol id="steps"></ol>
+  </section>
+
+  <p class="foot">Everything runs on your phone. Your audio is never uploaded anywhere.<br>MP3 encoding by <a href="https://lame.sourceforge.io/">LAME</a> (lamejs, LGPL).</p>
+</main>
+
+<script>
+{
+const $ = id => document.getElementById(id);
+const SR = 44100;
+let worker = null, result = null, mode = "after", urls = {}, downloads = null;
+
+// show picked file names
+function pick(inp, nameEl, drop, empty) {
+  inp.addEventListener("change", () => {
+    const f = inp.files[0];
+    nameEl.textContent = f ? "✓ " + f.name : empty;
+    drop.classList.toggle("has", !!f);
+    if (inp.id === "beat") $("nudgeBox").hidden = !f;
+  });
+}
+pick($("vocal"), $("vName"), $("vDrop"), "Tap to pick your rap");
+pick($("beat"), $("bName"), $("bDrop"), "Tap to add the beat");
+
+// turn any audio file into raw sound at 44.1 kHz
+async function decode(file) {
+  const buf = await file.arrayBuffer();
+  const Ctx = window.OfflineAudioContext || window.webkitOfflineAudioContext;
+  const ctx = new Ctx(2, 1, SR);
+  const ab = await new Promise((ok, bad) => {
+    const p = ctx.decodeAudioData(buf, ok, () => bad(new Error("Couldn't read " + file.name + ". Try mp3, m4a or wav.")));
+    if (p && p.then) p.then(ok, () => bad(new Error("Couldn't read " + file.name + ". Try mp3, m4a or wav.")));
+  });
+  const ch = [];
+  for (let c = 0; c < Math.min(2, ab.numberOfChannels); c++) ch.push(new Float32Array(ab.getChannelData(c)));
+  return ch;
+}
+
+function setProgress(msg, p) {
+  $("msg").textContent = msg;
+  $("bar").style.width = Math.round(p * 100) + "%";
+}
+
+function getWorker() {
+  if (!worker) worker = new Worker(new URL("engine.js", location.href).href);
+  return worker;
+}
+
+$("form").addEventListener("submit", async e => {
+  e.preventDefault();
+  const vf = $("vocal").files[0], bf = $("beat").files[0];
+  if (!vf) { $("msg").innerHTML = '<span class="err">Pick your vocal first.</span>'; return; }
+  $("go").disabled = true; $("app").classList.add("busy"); $("meter").hidden = false;
+  setProgress("Opening your files…", 0.02);
+  try {
+    const vocal = await decode(vf);
+    const beat = bf ? await decode(bf) : null;
+    if (vocal[0].length > SR * 60 * 8) throw new Error("That's over 8 minutes. Trim it a bit first.");
+    const opt = {
+      style: document.querySelector("input[name=style]:checked").value,
+      loudness: document.querySelector("input[name=loud]:checked").value,
+      offsetMs: bf ? Math.max(-2000, Math.min(2000, +$("offset").value || 0)) : 0
+    };
+    const res = await new Promise((ok, bad) => {
+      let w;
+      try { w = getWorker(); } catch (err) { bad(new Error("This browser blocked the sound engine. Try another browser.")); return; }
+      w.onmessage = m => {
+        const d = m.data;
+        if (d.type === "progress") setProgress(d.msg, d.p);
+        else if (d.type === "done") ok(d);
+        else if (d.type === "error") bad(new Error(d.msg));
+      };
+      w.onerror = ev => { ev.preventDefault(); worker = null; bad(new Error("The sound engine crashed" + (ev.message ? ": " + ev.message : "") + ". Try a shorter file.")); };
+      const transfer = vocal.concat(beat || []).map(c => c.buffer);
+      w.postMessage({ vocal, beat, opt, lameUrl: new URL("lame.min.js", location.href).href }, transfer);
+    });
+    show(res);
+    setProgress("Done ✓", 1);
+  } catch (err) {
+    $("msg").innerHTML = "";
+    const s = document.createElement("span"); s.className = "err"; s.textContent = err.message; $("msg").append(s);
+  } finally {
+    $("go").disabled = false; $("app").classList.remove("busy");
+  }
+});
+
+function show(res) {
+  result = res;
+  Object.values(urls).forEach(u => URL.revokeObjectURL(u));
+  urls = { after: URL.createObjectURL(res.after), before: URL.createObjectURL(res.before) };
+  setMode("after", false);
+  const s = res.stats;
+  const pills = [["Style", s.style], ["Loudness", s.lufs + " LUFS"], ["Peak", s.peak + " dB"], ["Voice over room noise (before)", s.noiseGap + " dB"], ["Length", s.seconds + "s"]];
+  $("pills").replaceChildren(...pills.map(([k, v]) => { const p = document.createElement("span"); p.className = "pill"; p.append(k + ": "); const b = document.createElement("b"); b.textContent = v; p.append(b); return p; }));
+  $("steps").replaceChildren(...res.steps.map(st => {
+    const li = document.createElement("li"), em = document.createElement("em"), sm = document.createElement("small");
+    em.textContent = st.stage; sm.textContent = st.why; li.append(em, st.what, sm); return li;
+  }));
+  $("result").hidden = false; $("stepsBox").hidden = false; $("saveMsg").textContent = "";
+  drawWave();
+  $("result").scrollIntoView({ behavior: matchMedia("(prefers-reduced-motion: reduce)").matches ? "auto" : "smooth" });
+}
+
+// waveform: before (faint) behind after (red)
+const cv = $("wave");
+function drawWave() {
+  if (!result) return;
+  const W = cv.clientWidth, H = cv.clientHeight, dpr = devicePixelRatio || 1;
+  cv.width = W * dpr; cv.height = H * dpr;
+  const g = cv.getContext("2d"); g.setTransform(dpr, 0, 0, dpr, 0, 0); g.clearRect(0, 0, W, H);
+  const css = getComputedStyle(document.documentElement);
+  const layer = (pk, color, alpha) => {
+    g.globalAlpha = alpha; g.fillStyle = color;
+    for (let x = 0; x < W; x++) {
+      const v = pk[Math.floor(x / W * pk.length)] || 0, h = Math.max(1, v * (H - 8));
+      g.fillRect(x, (H - h) / 2, 1, h);
+    }
+  };
+  layer(result.peaks.before, css.getPropertyValue("--dim"), mode === "before" ? 0.9 : 0.35);
+  if (mode === "after") layer(result.peaks.after, "#e8321f", 0.9);
+  g.globalAlpha = 1;
+}
+new ResizeObserver(drawWave).observe(cv);
+
+function setMode(m, keep = true) {
+  const p = $("player"), t = p.currentTime, playing = !p.paused;
+  mode = m;
+  $("bBefore").setAttribute("aria-pressed", m === "before");
+  $("bAfter").setAttribute("aria-pressed", m === "after");
+  p.src = urls[m];
+  if (keep) p.addEventListener("loadedmetadata", () => {
+    p.currentTime = Math.min(t, p.duration || t);
+    if (playing) p.play().catch(() => {});
+  }, { once: true });
+  drawWave();
+}
+$("bBefore").addEventListener("click", () => result && setMode("before"));
+$("bAfter").addEventListener("click", () => result && setMode("after"));
+
+// saving needs the platform's downloads permission
+(async () => {
+  try { downloads = window.claude ? await window.claude.use("downloads") : null; } catch (e) { downloads = null; }
+  if (downloads) $("save").hidden = false;
+  else $("saveMsg").textContent = "";
+})();
+$("save").addEventListener("click", async () => {
+  if (!result || !downloads) return;
+  $("saveMsg").textContent = "";
+  try {
+    await downloads.save({ filename: "one-take-mastered.mp3", data: result.after });
+    $("saveMsg").textContent = "Saved ✓";
+  } catch (err) {
+    const c = err && err.code;
+    $("saveMsg").textContent =
+      c === "declined" ? "Not saved." :
+      c === "rate_limited" ? "One second, then try again." :
+      c === "host_unavailable" ? "This app can't save files. Open this page in your phone's browser to save." :
+      "Couldn't save here.";
+  }
+});
+}
+</script>
+</body>
+</html>
