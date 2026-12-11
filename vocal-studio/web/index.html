@@ -235,17 +235,80 @@ $("recBtn").addEventListener("click", async () => {
 const inClaude = !!window.claude || /claude(usercontent)?\.(ai|com)/.test(document.referrer);
 
 // turn any audio file into raw sound at 44.1 kHz
+const pulled = new Map(); // files whose audio we already pulled out by playing them
 async function decode(file) {
+  if (pulled.has(file)) return pulled.get(file).map(c => new Float32Array(c));
   const buf = await file.arrayBuffer();
   const Ctx = window.OfflineAudioContext || window.webkitOfflineAudioContext;
   const ctx = new Ctx(2, 1, SR);
   const ab = await new Promise((ok, bad) => {
-    const p = ctx.decodeAudioData(buf, ok, () => bad(new Error("Couldn't read " + file.name + ". Try mp3, m4a or wav.")));
-    if (p && p.then) p.then(ok, () => bad(new Error("Couldn't read " + file.name + ". Try mp3, m4a or wav.")));
+    let done = false;
+    const fail = () => {
+      if (done) return; done = true;
+      const e = new Error("Couldn't read " + file.name + " directly (videos like .mov can't be opened this way).");
+      e.file = file; bad(e);
+    };
+    const win = b => { if (!done) { done = true; ok(b); } };
+    const p = ctx.decodeAudioData(buf, win, fail);
+    if (p && p.then) p.then(win, fail);
   });
   const ch = [];
   for (let c = 0; c < Math.min(2, ab.numberOfChannels); c++) ch.push(new Float32Array(ab.getChannelData(c)));
   return ch;
+}
+
+// Plan B for videos and odd formats: play the file silently and record its sound as it plays.
+// Works on anything the phone can play, but takes as long as the recording.
+async function pullAudio(file, ctx) {
+  const el = document.createElement("video");
+  el.playsInline = true; el.preload = "auto"; el.src = URL.createObjectURL(file);
+  await new Promise((ok, bad) => { el.onloadedmetadata = ok; el.onerror = () => bad(new Error("Your phone can't play " + file.name + " either. Try a different file.")); });
+  const src = ctx.createMediaElementSource(el), proc = ctx.createScriptProcessor(4096, 2, 2), mute = ctx.createGain();
+  mute.gain.value = 0; // capture it, don't blast it out of the speaker
+  const L = [], R = [];
+  proc.onaudioprocess = e => {
+    if (el.paused || el.ended) return;
+    L.push(new Float32Array(e.inputBuffer.getChannelData(0)));
+    R.push(new Float32Array(e.inputBuffer.getChannelData(e.inputBuffer.numberOfChannels > 1 ? 1 : 0)));
+    if (el.duration) setProgress("Pulling the audio out of your video… " + Math.round(el.currentTime) + "s / " + Math.round(el.duration) + "s", Math.min(0.95, el.currentTime / el.duration));
+  };
+  src.connect(proc); proc.connect(mute); mute.connect(ctx.destination);
+  await ctx.resume();
+  await el.play();
+  await new Promise(ok => { el.onended = ok; });
+  await new Promise(ok => setTimeout(ok, 300));
+  src.disconnect(); proc.disconnect(); URL.revokeObjectURL(el.src);
+  const n = L.reduce((a, b) => a + b.length, 0);
+  if (!n) throw new Error("No sound came out of " + file.name + ".");
+  const buf = ctx.createBuffer(2, n, ctx.sampleRate);
+  let o = 0; L.forEach((c, i) => { buf.getChannelData(0).set(c, o); buf.getChannelData(1).set(R[i], o); o += c.length; });
+  // convert to the engine's 44.1 kHz
+  const Off = window.OfflineAudioContext || window.webkitOfflineAudioContext;
+  const off = new Off(2, Math.ceil(n * SR / ctx.sampleRate), SR), s = off.createBufferSource();
+  s.buffer = buf; s.connect(off.destination); s.start();
+  const out = await off.startRendering();
+  return [new Float32Array(out.getChannelData(0)), new Float32Array(out.getChannelData(1))];
+}
+function offerPull(file) {
+  const b = document.createElement("button");
+  b.type = "button"; b.className = "go"; b.style.marginTop = "10px"; b.style.fontSize = "16px";
+  b.textContent = "Pull the audio out of " + (file.name.length > 28 ? "this file" : file.name);
+  const note = document.createElement("div"); note.className = "msg";
+  note.textContent = "This plays it silently and records the sound, so it takes as long as the recording. Keep this screen open.";
+  b.addEventListener("click", async () => {
+    b.disabled = true; $("go").disabled = true; $("app").classList.add("busy"); $("meter").hidden = false;
+    const AC = window.AudioContext || window.webkitAudioContext, ctx = new AC(); // made right on the tap so the phone allows sound
+    try {
+      pulled.set(file, await pullAudio(file, ctx));
+      setProgress("Got the audio ✓ Mixing now…", 0.02);
+      $("go").disabled = false;
+      $("form").requestSubmit ? $("form").requestSubmit() : $("go").click();
+    } catch (err) {
+      $("msg").textContent = ""; const sp = document.createElement("span"); sp.className = "err"; sp.textContent = err.message; $("msg").append(sp);
+      $("go").disabled = false; $("app").classList.remove("busy");
+    } finally { ctx.close && ctx.close(); }
+  });
+  $("msg").append(b, note);
 }
 
 function setProgress(msg, p) {
@@ -293,6 +356,7 @@ $("form").addEventListener("submit", async e => {
   } catch (err) {
     $("msg").innerHTML = "";
     const s = document.createElement("span"); s.className = "err"; s.textContent = err.message; $("msg").append(s);
+    if (err.file) offerPull(err.file);
   } finally {
     $("go").disabled = false; $("app").classList.remove("busy");
   }
