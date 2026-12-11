@@ -149,6 +149,78 @@ function denoise(x, strength, onProgress) {
   return y;
 }
 
+/* ---------------- beat-bleed removal (recorded with the beat out loud) ----------------
+   We know exactly what beat was playing, so:
+   1. find WHEN it shows up in the vocal recording (cross-correlation),
+   2. learn how the room + speaker changed it (one filter per pitch),
+   3. subtract that copy of the beat, then turn down what's left of it.            */
+function nextPow2(n) { var p = 1; while (p < n) p <<= 1; return p; }
+function findLag(voc, beat, maxLagSec) {
+  // compare the first 20 s; positive lag = beat shows up later in the vocal recording
+  var len = Math.min(voc.length, beat.length, SR * 20), maxLag = Math.round(maxLagSec * SR);
+  var N = nextPow2(len + maxLag * 2), ar = new Float64Array(N), ai = new Float64Array(N), br = new Float64Array(N), bi = new Float64Array(N);
+  for (var i = 0; i < len; i++) { ar[i] = voc[i]; br[i] = beat[i]; }
+  fft(ar, ai); fft(br, bi);
+  for (i = 0; i < N; i++) { // A * conj(B), whitened (PHAT) so the sharp peak stands out
+    var re = ar[i] * br[i] + ai[i] * bi[i], im = ai[i] * br[i] - ar[i] * bi[i], m = Math.hypot(re, im) + 1e-12;
+    ar[i] = re / m; ai[i] = -im / m; // conjugate for inverse-via-forward
+  }
+  fft(ar, ai);
+  var best = 0, bestV = -Infinity, sum = 0;
+  for (var l = -Math.round(0.2 * SR); l <= maxLag; l++) {
+    var v = ar[(l + N) % N] / N; sum += Math.abs(v);
+    if (v > bestV) { bestV = v; best = l; }
+  }
+  var avg = sum / (maxLag + Math.round(0.2 * SR) + 1);
+  return { lag: best, confidence: bestV / (avg + 1e-12) };
+}
+function debleed(voc, beatMono, lag) {
+  var Nf = 4096, H = 1024, w = hann(Nf), bins = Nf / 2 + 1, n = voc.length;
+  var b = new Float32Array(n); // beat moved to where it sits in the recording
+  for (var i = 0; i < n; i++) { var j = i - lag; if (j >= 0 && j < beatMono.length) b[i] = beatMono[j]; }
+  var frames = Math.ceil(n / H) + 1, padV = new Float32Array(frames * H + Nf), padB = new Float32Array(frames * H + Nf);
+  padV.set(voc, Nf / 2); padB.set(b, Nf / 2);
+  var vr = new Float64Array(Nf), vi = new Float64Array(Nf), br = new Float64Array(Nf), bi = new Float64Array(Nf);
+  var sxr = new Float64Array(bins), sxi = new Float64Array(bins), sbb = new Float64Array(bins);
+  function load(f) {
+    for (var k = 0; k < Nf; k++) { vr[k] = padV[f * H + k] * w[k]; vi[k] = 0; br[k] = padB[f * H + k] * w[k]; bi[k] = 0; }
+    fft(vr, vi); fft(br, bi);
+  }
+  // pass 1: how loud / how colored is the beat inside the recording, per pitch
+  for (var f = 0; f < frames; f++) {
+    load(f);
+    for (var k = 0; k < bins; k++) {
+      sxr[k] += vr[k] * br[k] + vi[k] * bi[k]; sxi[k] += vi[k] * br[k] - vr[k] * bi[k];
+      sbb[k] += br[k] * br[k] + bi[k] * bi[k];
+    }
+  }
+  var hr = new Float64Array(bins), hi = new Float64Array(bins);
+  for (k = 0; k < bins; k++) { hr[k] = sxr[k] / (sbb[k] + 1e-9); hi[k] = sxi[k] / (sbb[k] + 1e-9); }
+  // pass 2: subtract the predicted beat, then gently turn down leftovers
+  var out = new Float64Array(padV.length), norm = new Float64Array(padV.length), prev = new Float64Array(bins).fill(1);
+  var eBefore = 0, eAfter = 0;
+  for (f = 0; f < frames; f++) {
+    load(f);
+    for (k = 0; k < bins; k++) {
+      var pr = hr[k] * br[k] - hi[k] * bi[k], pi = hr[k] * bi[k] + hi[k] * br[k];  // predicted bleed
+      var er = vr[k] - pr, ei = vi[k] - pi;
+      var pm = pr * pr + pi * pi, em = er * er + ei * ei + 1e-12;
+      var g = Math.sqrt(Math.max(0.12, 1 - 1.2 * pm / em));
+      g = 0.6 * g + 0.4 * prev[k]; prev[k] = g;
+      er *= g; ei *= g;
+      eBefore += vr[k] * vr[k] + vi[k] * vi[k]; eAfter += er * er + ei * ei;
+      vr[k] = er; vi[k] = ei;
+      if (k > 0 && k < Nf / 2) { vr[Nf - k] = er; vi[Nf - k] = -ei; }
+    }
+    for (k = 0; k < Nf; k++) vi[k] = -vi[k];
+    fft(vr, vi);
+    for (k = 0; k < Nf; k++) { var idx = f * H + k; out[idx] += vr[k] / Nf * w[k]; norm[idx] += w[k] * w[k]; }
+  }
+  var y = new Float32Array(n);
+  for (i = 0; i < n; i++) { var q = i + Nf / 2; y[i] = norm[q] > 1e-6 ? out[q] / norm[q] : 0; }
+  return { audio: y, removedDb: 10 * Math.log10((eBefore + 1e-12) / (eAfter + 1e-12)) };
+}
+
 /* ---------------- dynamics (hand-written, no auto-gain) ---------------- */
 function detectorDb(x, ms) { // smoothed RMS level of each sample, in dB
   var a = Math.exp(-1 / (ms / 1000 * SR)), p = 0, out = new Float32Array(x.length);
@@ -255,6 +327,28 @@ function run(vocalChans, beatChans, opt, progress) {
   for (var c = 0; c < vocalChans.length; c++) for (var i = 0; i < n; i++) mono[i] += vocalChans[c][i] / vocalChans.length;
   add("Cleanup", "Turned the vocal into one centered track", "Lead vocals sit dead-center in pro mixes so they hit hard in both speakers.");
 
+  // fallback timing from the recorder (when the beat started after the mic), used if the beat can't be found in the vocal
+  var autoShift = Math.round((opt.recOffsetMs || 0) / 1000 * SR);
+  if (hasBeat && opt.bleed) {
+    progress("Finding the beat inside your recording…", 0.06);
+    var bm = new Float32Array(beatChans[0].length);
+    for (c = 0; c < beatChans.length; c++) for (i = 0; i < bm.length; i++) bm[i] += beatChans[c][i] / beatChans.length;
+    var fl = findLag(mono, bm, 1.5);
+    stats.bleedConfidence = +fl.confidence.toFixed(1);
+    if (fl.confidence > 30) { // no beat scores ~5; even a faint real leak scores 300+
+      progress("Removing the beat that leaked into your mic…", 0.08);
+      var db_ = debleed(mono, bm, fl.lag);
+      mono = db_.audio; autoShift = -fl.lag;
+      add("Cleanup", "Removed the beat that leaked into your mic",
+        "You recorded with the beat playing out loud. We found that exact beat in your recording, matched how your room and speaker changed it, and subtracted it, so only your voice gets mixed.");
+      add("Cleanup", "Lined your vocal up with the beat automatically (" + Math.round(fl.lag / SR * 1000) + " ms)",
+        "Your phone's speaker and mic add a small delay. We measured it from the beat in your recording and took it back out.");
+    } else {
+      add("Cleanup", "Didn't find the beat in your vocal, so left it alone",
+        "No beat bleed showed up in the recording (headphones or the phone's echo canceller already kept it out). Nothing to remove.");
+    }
+  }
+
   var r = frameRmsDb(mono), floorDb = percentile(r, 10), voiceDb = percentile(r, 90), snr = voiceDb - floorDb;
   stats.noiseGap = +snr.toFixed(1);
   if (voiceDb < -60) throw new Error("That file is basically silent. Check you picked the right recording.");
@@ -340,14 +434,14 @@ function run(vocalChans, beatChans, opt, progress) {
   /* ---- BEAT ---- */
   if (hasBeat) {
     progress("Putting you on the beat…", 0.83);
-    var shift = Math.round((opt.offsetMs || 0) / 1000 * SR);
+    var shift = autoShift + Math.round((opt.offsetMs || 0) / 1000 * SR);
     if (shift) {
       mix = mix.map(function (ch) {
         var y = new Float32Array(Math.max(1, ch.length + shift));
         if (shift > 0) y.set(ch, shift); else y.set(ch.subarray(-shift));
         return y;
       });
-      add("Mix", "Moved your vocal " + (shift > 0 ? "+" : "") + Math.round(opt.offsetMs) + " ms", "Your timing nudge.");
+      if (opt.offsetMs) add("Mix", "Moved your vocal " + (opt.offsetMs > 0 ? "+" : "") + Math.round(opt.offsetMs) + " ms", "Your timing nudge.");
     }
     var bt = beatChans.length > 1 ? beatChans : [beatChans[0], beatChans[0]];
     bt = bt.map(function (ch) { return filt(ch, biquad("peak", 2500, -2, 0.8)); });
@@ -425,7 +519,7 @@ function peaks(chans, bins) {
 }
 
 /* ---------------- worker / node glue ---------------- */
-if (typeof module !== "undefined") module.exports = { run: run, lufs: lufs, toMp3: toMp3, STYLES: STYLES, TARGETS: TARGETS, SR: SR };
+if (typeof module !== "undefined") module.exports = { findLag: findLag, debleed: debleed, run: run, lufs: lufs, toMp3: toMp3, STYLES: STYLES, TARGETS: TARGETS, SR: SR };
 if (typeof importScripts === "function") {
   self.onmessage = function (e) {
     try {

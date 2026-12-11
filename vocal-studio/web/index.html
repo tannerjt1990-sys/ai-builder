@@ -64,6 +64,8 @@ audio{width:100%;margin:4px 0}
 .pills{display:flex;flex-wrap:wrap;gap:6px;margin:12px 0}
 .pill{border:1px solid var(--line);border-radius:999px;padding:3px 11px;font-size:13px;color:var(--dim);white-space:nowrap}
 .pill b{color:var(--ink)}
+.check{display:flex;gap:10px;align-items:flex-start;margin-top:12px;font-size:15px;cursor:pointer}
+.check input{width:22px;height:22px;flex:none;margin-top:1px;accent-color:var(--red)}
 .recrow{display:flex;align-items:center;gap:12px;margin-top:12px}
 .rec{background:var(--redsoft);color:var(--red);display:inline-flex;align-items:center;gap:10px}
 .rec .dot{width:12px;height:12px;border-radius:50%;background:var(--red)}
@@ -94,11 +96,16 @@ li small{display:block;color:var(--dim);font-size:14px}
       <strong id="vName">Tap to pick your rap</strong>
       <span>Voice memo, mp3, wav, m4a: anything</span>
     </label>
+    <p class="sub">How will you hear the beat?</p>
+    <div class="chips" role="radiogroup" aria-label="How you hear the beat">
+      <label><input type="radio" name="hear" value="speaker" checked><span>Phone speaker (no headphones)</span></label>
+      <label><input type="radio" name="hear" value="phones"><span>Headphones</span></label>
+    </div>
     <div class="recrow">
       <button type="button" class="rec" id="recBtn"><span class="dot" aria-hidden="true"></span><span id="recLabel">Record here</span></button>
       <span class="timer" id="timer" aria-live="off"></span>
     </div>
-    <p class="hint" id="recHint">Tap Record and rap. Add your beat first (step 2) and it plays while you record. <b>Wear headphones</b> so the beat doesn't leak into your mic.</p>
+    <p class="hint" id="recHint">Add your beat first (step 2) and it plays while you record. No headphones? No problem: we find the beat in your recording and take it back out. Tip: keep the phone's speaker a bit quieter than your voice.</p>
 
     <p class="step" style="margin-top:22px">2 · Your beat <span style="color:var(--dim);font-weight:400">(optional)</span></p>
     <label class="drop" id="bDrop">
@@ -106,9 +113,10 @@ li small{display:block;color:var(--dim);font-size:14px}
       <strong id="bName">Tap to add the beat</strong>
       <span>Skip this for an a cappella</span>
     </label>
+    <label class="check" id="bleedBox" hidden><input type="checkbox" id="bleed"> The beat was playing out loud when I recorded (no headphones). Remove it from my vocal.</label>
     <div id="nudgeBox" hidden>
       <p class="sub">Timing nudge</p>
-      <div class="nudge"><input type="number" id="offset" value="0" step="1" min="-2000" max="2000" inputmode="numeric"><span class="hint" style="margin:0">ms. Leave at 0 unless you sound early or late. + moves you later.</span></div>
+      <div class="nudge"><input type="number" id="offset" value="0" step="1" min="-2000" max="2000" inputmode="numeric"><span class="hint" style="margin:0">ms. Leave at 0 unless you sound early or late. + moves you later. (With the box above checked, timing is lined up for you and this adds on top.)</span></div>
     </div>
 
     <p class="step" style="margin-top:22px">3 · Your sound</p>
@@ -164,7 +172,7 @@ function pick(inp, nameEl, drop, empty) {
     const f = inp.files[0];
     nameEl.textContent = f ? "✓ " + f.name : empty;
     drop.classList.toggle("has", !!f);
-    if (inp.id === "beat") $("nudgeBox").hidden = !f;
+    if (inp.id === "beat") { $("nudgeBox").hidden = !f; $("bleedBox").hidden = !f; }
   });
 }
 pick($("vocal"), $("vName"), $("vDrop"), "Tap to pick your rap");
@@ -172,7 +180,7 @@ $("vocal").addEventListener("change", () => { if ($("vocal").files[0]) { recorde
 pick($("beat"), $("bName"), $("bDrop"), "Tap to add the beat");
 
 // ---- record from the mic (works on a normal website; Claude's viewer blocks the mic) ----
-let rec = null, chunks = [], beatEl = null, tick = null, t0 = 0, beatStartMs = null;
+let rec = null, chunks = [], beatEl = null, tick = null, t0 = 0, beatStartMs = null, recSpeaker = false, recOffsetMs = 0;
 function fmt(ms) { const s = Math.floor(ms / 1000); return Math.floor(s / 60) + ":" + String(s % 60).padStart(2, "0"); }
 function stopAll() {
   if (beatEl) { beatEl.pause(); beatEl = null; }
@@ -184,7 +192,10 @@ $("recBtn").addEventListener("click", async () => {
   let stream;
   try {
     if (!navigator.mediaDevices || !window.MediaRecorder) throw new Error("unsupported");
-    stream = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: false, noiseSuppression: false, autoGainControl: false } });
+    const speaker = document.querySelector("input[name=hear]:checked").value === "speaker";
+    // speaker mode: let the phone's own echo canceller (the speakerphone trick) keep the beat out of the mic
+    stream = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: speaker, noiseSuppression: false, autoGainControl: false } });
+    recSpeaker = speaker;
   } catch (err) {
     $("recHint").textContent = inClaude
       ? "Claude's app blocks the microphone on its pages. Open the website version of One Take Studio to record, or record in your voice memo app and pick the file above."
@@ -197,6 +208,7 @@ $("recBtn").addEventListener("click", async () => {
   rec = new MediaRecorder(stream);
   rec.ondataavailable = e => { if (e.data.size) chunks.push(e.data); };
   rec.onstop = () => {
+    recOffsetMs = 0;
     stream.getTracks().forEach(t => t.stop());
     stopAll();
     const type = rec.mimeType || "audio/webm";
@@ -204,7 +216,8 @@ $("recBtn").addEventListener("click", async () => {
     $("vocal").value = ""; $("vName").textContent = "✓ Your recording (" + fmt(performance.now() - t0) + ")"; $("vDrop").classList.add("has");
     $("timer").textContent = "";
     // the beat started a moment after the mic did: line them back up
-    if (beatStartMs != null) $("offset").value = -Math.round(beatStartMs);
+    if (beatStartMs != null && !recSpeaker) $("offset").value = -Math.round(beatStartMs);
+    if (recSpeaker && $("beat").files[0]) { $("bleed").checked = true; $("offset").value = 0; recOffsetMs = beatStartMs != null ? -Math.round(beatStartMs) : 0; }
   };
   rec.onstart = () => {
     t0 = performance.now();
@@ -258,7 +271,9 @@ $("form").addEventListener("submit", async e => {
     const opt = {
       style: document.querySelector("input[name=style]:checked").value,
       loudness: document.querySelector("input[name=loud]:checked").value,
-      offsetMs: bf ? Math.max(-2000, Math.min(2000, +$("offset").value || 0)) : 0
+      offsetMs: bf ? Math.max(-2000, Math.min(2000, +$("offset").value || 0)) : 0,
+      bleed: !!bf && $("bleed").checked,
+      recOffsetMs: recorded && !$("vocal").files[0] ? recOffsetMs : 0
     };
     const res = await new Promise((ok, bad) => {
       let w;
